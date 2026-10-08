@@ -3,6 +3,7 @@
 #include <linux/module.h>
 #include <linux/pci.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 
 #include "nv_fermi_drv.h"
 
@@ -113,7 +114,7 @@ static int nv_fermi_parse_bit_header(struct nv_fermi_priv *priv,
            hdr->token_size, NV_BIT_MIN_TOKEN_SIZE);
     return -EINVAL;
   }
-  if (bit_sig_off + NV_BIT_SIGNATURE_LEN + hdr->header_size > priv->vbios_len) {
+  if (bit_sig_off + hdr->header_size > priv->vbios_len) {
     pr_err(DRV_NAME
            ": BIT header_size=%u runs past the end of the VBIOS (len=%zu)\n",
            hdr->header_size, priv->vbios_len);
@@ -127,7 +128,7 @@ static int nv_fermi_parse_bit_header(struct nv_fermi_priv *priv,
                      "expected 0x00) -- data may be corrupted\n",
             sum);
 
-  *tokens_off = bit_sig_off + NV_BIT_SIGNATURE_LEN + hdr->header_size;
+  *tokens_off = bit_sig_off + hdr->header_size;
   return 0;
 }
 
