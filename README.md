@@ -1,3 +1,5 @@
+# There is no second device for testing(stop)
+
 # NovaFermi
 
 An independent out-of-tree Linux kernel module (DRM/KMS) for NVIDIA Fermi-architecture GPUs, specifically the GeForce GT 430 (GF108 chip).
