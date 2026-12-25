@@ -1,1 +1,10 @@
 .vscode
+*.o
+*.ko
+*.mod
+*.mod.c
+*.mod.o
+Module.symvers
+modules.order
+.*.cmd
+*.dwo

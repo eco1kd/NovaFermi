@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0
 #include <linux/ctype.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
@@ -19,12 +20,13 @@ struct nv_bit_header {
   u8 checksum;
 };
 
-struct nv_bit_token {
-  u8 id;
-  u8 version;
-  u16 length;
-  u16 offset;
-};
+/* Table dumps are useful when bring-up debugging a VBIOS; they are off by
+ * default so a normal probe does not print every table as hex. */
+static bool nv_fermi_dump_tables;
+module_param_named(dump_tables, nv_fermi_dump_tables, bool, 0444);
+MODULE_PARM_DESC(dump_tables,
+                 "Print the raw BIT/DCB/CCB/GPIO tables at probe time "
+                 "(default: false)");
 
 #define NV_BIT_MIN_HEADER_SIZE (NV_BIT_SIGNATURE_LEN + 6)
 #define NV_BIT_MIN_TOKEN_SIZE 6
@@ -89,12 +91,15 @@ static int nv_fermi_parse_bit_header(struct nv_fermi_priv *priv,
                                      size_t bit_sig_off,
                                      struct nv_bit_header *hdr,
                                      size_t *tokens_off) {
-  const u8 *p = priv->vbios + bit_sig_off + NV_BIT_SIGNATURE_LEN;
+  const u8 *p;
   u8 sum = 0;
   size_t i;
 
+  /* Bounds check first: the pointer is only formed once the fixed header
+   * is known to lie inside the VBIOS image. */
   if (bit_sig_off + NV_BIT_SIGNATURE_LEN + 6 > priv->vbios_len)
     return -EINVAL;
+  p = priv->vbios + bit_sig_off + NV_BIT_SIGNATURE_LEN;
 
   hdr->bcd_version = p[0] | (p[1] << 8);
   hdr->header_size = p[2];
@@ -123,17 +128,20 @@ static int nv_fermi_parse_bit_header(struct nv_fermi_priv *priv,
 
   for (i = 0; i < hdr->header_size; i++)
     sum += priv->vbios[bit_sig_off + i];
-  if (sum != 0)
-    pr_warn(DRV_NAME ": BIT header checksum does not add up (sum=0x%02x, "
-                     "expected 0x00) -- data may be corrupted\n",
-            sum);
+  if (sum != 0) {
+    /* A bad header checksum means the table directory cannot be trusted:
+     * every token offset read from it would be a guess. */
+    pr_err(DRV_NAME ": BIT header checksum does not add up (sum=0x%02x, "
+                    "expected 0x00) -- data is corrupted\n", sum);
+    return -EINVAL;
+  }
 
   *tokens_off = bit_sig_off + hdr->header_size;
   return 0;
 }
 
-static int nv_fermi_bit_find(struct nv_fermi_priv *priv, u8 id,
-                             struct nv_bit_token *out) {
+int nv_fermi_bit_find(struct nv_fermi_priv *priv, u8 id,
+                      struct nv_bit_token *out) {
   struct nv_bit_header hdr;
   size_t bit_off;
   size_t tokens_off;
@@ -147,10 +155,10 @@ static int nv_fermi_bit_find(struct nv_fermi_priv *priv, u8 id,
   if (nv_fermi_parse_bit_header(priv, bit_off, &hdr, &tokens_off))
     return -EINVAL;
 
-  pr_info(DRV_NAME ": BIT found at offset 0x%04zx, version=%u.%u, "
-                   "header_size=%u token_size=%u token_count=%u\n",
-          bit_off, hdr.bcd_version >> 8, hdr.bcd_version & 0xff,
-          hdr.header_size, hdr.token_size, hdr.token_count);
+  pr_debug(DRV_NAME ": BIT found at offset 0x%04zx, version=%u.%u, "
+                    "header_size=%u token_size=%u token_count=%u\n",
+           bit_off, hdr.bcd_version >> 8, hdr.bcd_version & 0xff,
+           hdr.header_size, hdr.token_size, hdr.token_count);
 
   for (i = 0; i < hdr.token_count; i++) {
     size_t off = tokens_off + (size_t)i * hdr.token_size;
@@ -164,10 +172,12 @@ static int nv_fermi_bit_find(struct nv_fermi_priv *priv, u8 id,
     }
     t = priv->vbios + off;
 
-    pr_info(DRV_NAME ":   BIT token[%d]: id='%c' (0x%02x) version=%u length=%u "
-                     "offset=0x%04x\n",
-            i, isprint(t[0]) ? t[0] : '?', t[0], t[1], t[2] | (t[3] << 8),
-            t[4] | (t[5] << 8));
+    /* Called for every token lookup (PLL search, PERF, voltage, DRAM...):
+     * debug level so a normal probe does not dump the directory N times. */
+    pr_debug(DRV_NAME ":   BIT token[%d]: id='%c' (0x%02x) version=%u "
+                      "length=%u offset=0x%04x\n",
+             i, isprint(t[0]) ? t[0] : '?', t[0], t[1], t[2] | (t[3] << 8),
+             t[4] | (t[5] << 8));
 
     if (t[0] == id) {
       out->id = t[0];
@@ -181,22 +191,28 @@ static int nv_fermi_bit_find(struct nv_fermi_priv *priv, u8 id,
   return -ENOENT;
 }
 
-static bool nv_fermi_dcb_header_plausible(const u8 *p) {
-  u8 version = p[0];
-  u8 header_len = p[1];
-  u8 entry_count = p[2];
-  u8 entry_len = p[3];
+/* Validate a DCB header candidate. The signature is mandatory: a pointer to
+ * bytes that merely look like a header is not a DCB. Versions 0x30..0x41
+ * share the layout used below (signature at +6, GPIO table at +10); older
+ * and newer ones have a different layout and are refused. */
+static int nv_fermi_dcb_validate(struct nv_fermi_priv *priv, u16 off) {
+  u8 version, header_len;
 
-  if (version < 0x20 || version > 0x50)
-    return false;
-  if (header_len < 4 || header_len > 64)
-    return false;
-  if (entry_count < 1 || entry_count > 32)
-    return false;
-  if (entry_len != 1 && entry_len != 2 && entry_len != 4 && entry_len != 8 &&
-      entry_len != 10)
-    return false;
-  return true;
+  if (!off)
+    return -ENOENT;
+  if ((size_t)off + 10 > priv->vbios_len)
+    return -EINVAL;
+  if (nv_bios_u32(priv, (size_t)off + 6) != NV_DCB_SIGNATURE)
+    return -EBADMSG;
+
+  version = nv_bios_u8(priv, off);
+  if (version < 0x30 || version > 0x41)
+    return -EOPNOTSUPP;
+
+  header_len = nv_bios_u8(priv, (size_t)off + 1);
+  if (header_len < 10 || (size_t)off + header_len > priv->vbios_len)
+    return -EINVAL;
+  return 0;
 }
 
 static void nv_fermi_scan_dcb_candidates(struct nv_fermi_priv *priv,
@@ -207,7 +223,7 @@ static void nv_fermi_scan_dcb_candidates(struct nv_fermi_priv *priv,
   pr_info(DRV_NAME ": BIT 'i' token: version=%u length=%u offset=0x%04x\n",
           bit_i->version, bit_i->length, bit_i->offset);
 
-  if ((size_t)bit_i->offset + dump_len <= priv->vbios_len) {
+  if (nv_fermi_dump_tables && (size_t)bit_i->offset + dump_len <= priv->vbios_len) {
     pr_info(DRV_NAME ": BIT 'i' table raw dump (%zu bytes at 0x%04x):\n",
             dump_len, bit_i->offset);
     print_hex_dump(KERN_INFO, DRV_NAME ": bit_i ", DUMP_PREFIX_OFFSET, 16, 1,
@@ -217,7 +233,6 @@ static void nv_fermi_scan_dcb_candidates(struct nv_fermi_priv *priv,
   for (i = 0; i + 2 <= dump_len; i += 2) {
     size_t off = bit_i->offset + i;
     u16 candidate;
-    const u8 *p;
 
     if (off + 2 > priv->vbios_len)
       break;
@@ -226,72 +241,54 @@ static void nv_fermi_scan_dcb_candidates(struct nv_fermi_priv *priv,
     if (!candidate || (size_t)candidate + 4 > priv->vbios_len)
       continue;
 
-    p = priv->vbios + candidate;
-    pr_info(DRV_NAME ": candidate @ bit_i+0x%02zx -> 0x%04x: version=0x%02x "
+    /* A1: the candidate scan is debug output; the header bytes are read
+     * straight from the VBIOS buffer (candidate + 4 was bounds checked
+     * above), so there is no unused pointer variable. */
+    pr_debug(DRV_NAME ": candidate @ bit_i+0x%02zx -> 0x%04x: version=0x%02x "
                      "header_len=%u entry_count=%u entry_len=%u %s\n",
-            i, candidate, p[0], p[1], p[2], p[3],
-            nv_fermi_dcb_header_plausible(p) ? "PLAUSIBLE" : "");
-  }
-
-  if (priv->vbios_len > 0x38) {
-    u16 legacy = priv->vbios[0x36] | (priv->vbios[0x37] << 8);
-
-    if (legacy && (size_t)legacy + 4 <= priv->vbios_len) {
-      const u8 *p = priv->vbios + legacy;
-
-      pr_info(DRV_NAME ": legacy candidate @ 0x36 -> 0x%04x: version=0x%02x "
-                       "header_len=%u entry_count=%u entry_len=%u %s\n",
-              legacy, p[0], p[1], p[2], p[3],
-              nv_fermi_dcb_header_plausible(p) ? "PLAUSIBLE" : "");
-    }
+             i, candidate, priv->vbios[candidate],
+             priv->vbios[candidate + 1], priv->vbios[candidate + 2],
+             priv->vbios[candidate + 3],
+             nv_fermi_dcb_validate(priv, candidate) ? "" : "VALID DCB");
   }
 }
 
 int nv_fermi_parse_dcb(struct nv_fermi_priv *priv, struct nv_dcb_header *dcb) {
   struct nv_bit_token bit_i;
-  u16 bit_i_off = 0;
-  u16 legacy_off = 0;
-  u16 dcb_off = 0;
-  bool bit_i_ok = false;
-  bool legacy_ok = false;
+  u16 dcb_off;
+  int ret;
   const u8 *p;
 
+  /* The DCB pointer lives at the fixed VBIOS offset 0x36 on every NV05+
+   * board; this is the only location the VBIOS format defines. */
+  dcb_off = nv_bios_u16(priv, 0x36);
+  ret = nv_fermi_dcb_validate(priv, dcb_off);
+  pr_info(DRV_NAME ": DCB pointer at 0x36: 0x%04x (%s, %d)\n", dcb_off,
+          ret ? "rejected" : "signature valid", ret);
+
+  /* BIT 'i' is the BIOS information token, not a DCB pointer. Its first word
+   * is only tried when 0x36 is unusable, and only the same signature check
+   * can make it acceptable. */
   if (nv_fermi_bit_find(priv, 'i', &bit_i) == 0) {
     nv_fermi_scan_dcb_candidates(priv, &bit_i);
 
-    if (bit_i.length >= 2 && (size_t)bit_i.offset + 2 <= priv->vbios_len) {
-      bit_i_off =
-          priv->vbios[bit_i.offset] | (priv->vbios[bit_i.offset + 1] << 8);
-      if (bit_i_off && (size_t)bit_i_off + 4 <= priv->vbios_len)
-        bit_i_ok = nv_fermi_dcb_header_plausible(priv->vbios + bit_i_off);
+    if (ret && bit_i.length >= 2) {
+      u16 alt = nv_bios_u16(priv, bit_i.offset);
+
+      if (!nv_fermi_dcb_validate(priv, alt)) {
+        pr_warn(DRV_NAME ": DCB pointer at 0x36 is unusable, using the "
+                         "signature-verified table at 0x%04x from BIT 'i'\n",
+                alt);
+        dcb_off = alt;
+        ret = 0;
+      }
     }
   }
 
-  if (priv->vbios_len > 0x38) {
-    legacy_off = priv->vbios[0x36] | (priv->vbios[0x37] << 8);
-    if (legacy_off && (size_t)legacy_off + 4 <= priv->vbios_len)
-      legacy_ok = nv_fermi_dcb_header_plausible(priv->vbios + legacy_off);
-  }
-
-  pr_info(
-      DRV_NAME
-      ": DCB candidate from BIT 'i': 0x%04x (%s), legacy 0x36: 0x%04x (%s)\n",
-      bit_i_off, bit_i_ok ? "plausible" : "not plausible", legacy_off,
-      legacy_ok ? "plausible" : "not plausible");
-
-  if (bit_i_ok) {
-    dcb_off = bit_i_off;
-    pr_info(DRV_NAME ": using DCB offset from BIT 'i' (plausible header)\n");
-  } else if (legacy_ok) {
-    dcb_off = legacy_off;
-    pr_info(
-        DRV_NAME
-        ": BIT 'i' pointer not plausible, using legacy offset 0x36 instead\n");
-  }
-
-  if (!dcb_off || (size_t)dcb_off + 4 > priv->vbios_len) {
-    pr_err(DRV_NAME ": could not obtain a valid DCB offset\n");
-    return -ENOENT;
+  if (ret) {
+    pr_err(DRV_NAME ": no DCB with a valid signature (0x%08x) found (%d)\n",
+           NV_DCB_SIGNATURE, ret);
+    return ret;
   }
 
   p = priv->vbios + dcb_off;
@@ -306,56 +303,44 @@ int nv_fermi_parse_dcb(struct nv_fermi_priv *priv, struct nv_dcb_header *dcb) {
           dcb->offset, dcb->version, dcb->header_len, dcb->entry_count,
           dcb->entry_len);
 
-  if ((size_t)dcb_off + dcb->header_len <= priv->vbios_len) {
+  if (nv_fermi_dump_tables &&
+      (size_t)dcb_off + dcb->header_len <= priv->vbios_len) {
     pr_info(DRV_NAME ": DCB header raw dump (%u bytes):\n", dcb->header_len);
     print_hex_dump(KERN_INFO, DRV_NAME ": dcb_hdr ", DUMP_PREFIX_OFFSET, 16, 1,
                    p, dcb->header_len, false);
   }
 
-  if (dcb->header_len >= 8) {
-    dcb->i2c_table_off = p[4] | (p[5] << 8);
+  dcb->i2c_table_off = p[4] | (p[5] << 8);
 
-    pr_info(DRV_NAME ": DCB i2c_table_off=0x%04x (confirmed)\n",
-            dcb->i2c_table_off);
+  pr_info(DRV_NAME ": DCB i2c_table_off=0x%04x (confirmed)\n",
+          dcb->i2c_table_off);
 
-    if ((size_t)dcb->i2c_table_off + 4 <= priv->vbios_len) {
-      const u8 *ip = priv->vbios + dcb->i2c_table_off;
-      u8 i_header_len = ip[1];
-      u8 i_entry_count = ip[2];
-      u8 i_entry_len = ip[3];
-      size_t i_full_len =
-          (size_t)i_header_len + (size_t)i_entry_count * i_entry_len;
+  /* O2: the bounds check and the warning belong to the dump only; a valid
+   * table inside the VBIOS must not produce a message. */
+  if (!nv_fermi_dump_tables)
+    ;
+  else if ((size_t)dcb->i2c_table_off + 4 <= priv->vbios_len) {
+    const u8 *ip = priv->vbios + dcb->i2c_table_off;
+    u8 i_header_len = ip[1];
+    u8 i_entry_count = ip[2];
+    u8 i_entry_len = ip[3];
+    size_t i_full_len =
+        (size_t)i_header_len + (size_t)i_entry_count * i_entry_len;
 
-      if ((size_t)dcb->i2c_table_off + i_full_len <= priv->vbios_len) {
-        pr_info(DRV_NAME ": I2C table raw dump (%zu bytes at 0x%04x, "
-                         "entry_count=%u entry_len=%u):\n",
-                i_full_len, dcb->i2c_table_off, i_entry_count, i_entry_len);
-        print_hex_dump(KERN_INFO, DRV_NAME ": i2c_tbl ", DUMP_PREFIX_OFFSET, 16,
-                       1, ip, i_full_len, false);
-      } else {
-        pr_warn(DRV_NAME ": i2c table claims %zu bytes but that runs past the "
-                         "VBIOS end, skipping dump\n",
-                i_full_len);
-      }
+    if ((size_t)dcb->i2c_table_off + i_full_len <= priv->vbios_len) {
+      pr_info(DRV_NAME ": I2C table raw dump (%zu bytes at 0x%04x, "
+                       "entry_count=%u entry_len=%u):\n",
+              i_full_len, dcb->i2c_table_off, i_entry_count, i_entry_len);
+      print_hex_dump(KERN_INFO, DRV_NAME ": i2c_tbl ", DUMP_PREFIX_OFFSET, 16,
+                     1, ip, i_full_len, false);
     } else {
-      pr_warn(DRV_NAME ": i2c_table_off=0x%04x out of bounds, skipping dump\n",
-              dcb->i2c_table_off);
+      pr_warn(DRV_NAME ": i2c table claims %zu bytes but that runs past the "
+                       "VBIOS end, skipping dump\n",
+              i_full_len);
     }
-  } else {
-    pr_warn(DRV_NAME ": DCB header_len=%u too small to contain i2c_table_off\n",
-            dcb->header_len);
-  }
-
-  if (dcb->header_len >= 10) {
-    u32 sig = p[6] | (p[7] << 8) | (p[8] << 16) | ((u32)p[9] << 24);
-
-    if (sig == NV_DCB_SIGNATURE)
-      pr_info(DRV_NAME ": DCB signature at +0x06 verified: 0x%08x\n", sig);
-    else
-      pr_warn(
-          DRV_NAME
-          ": DCB signature at +0x06 mismatch: got 0x%08x, expected 0x%08x\n",
-          sig, NV_DCB_SIGNATURE);
+  } else if (nv_fermi_dump_tables) {
+    pr_warn(DRV_NAME ": i2c_table_off=0x%04x out of bounds, skipping dump\n",
+            dcb->i2c_table_off);
   }
 
   if (dcb->header_len >= 12) {
@@ -365,7 +350,9 @@ int nv_fermi_parse_dcb(struct nv_fermi_priv *priv, struct nv_dcb_header *dcb) {
             ": DCB gpio_table_off=0x%04x (confirmed by NVIDIA DCB 4.0 spec)\n",
             dcb->gpio_table_off);
 
-    if ((size_t)dcb->gpio_table_off + 4 <= priv->vbios_len) {
+    if (!nv_fermi_dump_tables)
+      ;
+    else if ((size_t)dcb->gpio_table_off + 4 <= priv->vbios_len) {
       u8 g_header_len = priv->vbios[dcb->gpio_table_off + 1];
       u8 g_entry_count = priv->vbios[dcb->gpio_table_off + 2];
       u8 g_entry_len = priv->vbios[dcb->gpio_table_off + 3];
@@ -397,7 +384,8 @@ int nv_fermi_parse_dcb(struct nv_fermi_priv *priv, struct nv_dcb_header *dcb) {
                      "separate from CCB)\n",
             dcb->i2c_devices_table_off);
 
-    if ((size_t)dcb->i2c_devices_table_off + 4 <= priv->vbios_len) {
+    if (nv_fermi_dump_tables &&
+        (size_t)dcb->i2c_devices_table_off + 4 <= priv->vbios_len) {
       const u8 *dp = priv->vbios + dcb->i2c_devices_table_off;
       u8 d_header_len = dp[1];
       u8 d_entry_count = dp[2];
@@ -416,7 +404,7 @@ int nv_fermi_parse_dcb(struct nv_fermi_priv *priv, struct nv_dcb_header *dcb) {
     }
   }
 
-  if (dcb->entry_count && dcb->entry_len) {
+  if (nv_fermi_dump_tables && dcb->entry_count && dcb->entry_len) {
     size_t entries_off = (size_t)dcb_off + dcb->header_len;
     size_t dump_len = min_t(size_t, (size_t)dcb->entry_count * dcb->entry_len,
                             8u * dcb->entry_len);
