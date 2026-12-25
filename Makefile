@@ -1,12 +1,20 @@
-# NovaFermi 1.0.1
+# NovaFermi 1.0.2
 # Makefile for building the out-of-tree NovaFermi module (kbuild)
 
 obj-m += nv_fermi_drv.o
 
-# Phase 3 source tree: PCI glue, VBIOS/DCB/GPIO table decoding and the
-# bit-banged I2C engine.  There is no clock/voltage/power-management code,
-# no hardware abstraction layer and no display code in this tree.
-nv_fermi_drv-objs := core.o vbios.o gpio.o i2c.o
+# Phase 4 (1.0.2): read-only monitor layer on top of the Phase 3 core.
+#   core.o      PCI glue, probe/suspend/resume
+#   nv_hw.o     hardware abstraction layer (read-only GF108 operation table)
+#   vbios.o gpio.o i2c.o   VBIOS/DCB/GPIO tables, bit-banged I2C engine
+#   pstate.o    VBIOS PERF/P-state parser
+#   clk.o       clock monitor (core/GPC/memory, PLL and divider status)
+#   voltbios.o  VBIOS vmap/voltage table parser (read-only)
+#   volt.o      voltage monitor (VID/PWM -> uV, no voltage writes)
+#   therm.o     thermal monitor, fuse read, read-only fan table decode
+#   sysfs.o     read-only telemetry attributes
+nv_fermi_drv-objs := core.o nv_hw.o vbios.o gpio.o i2c.o pstate.o clk.o \
+	voltbios.o volt.o therm.o sysfs.o
 
 KDIR ?= /lib/modules/$(shell uname -r)/build
 PWD  := $(shell pwd)
