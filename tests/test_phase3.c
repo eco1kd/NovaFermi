@@ -64,6 +64,39 @@ void *nv_stub_pci_map_rom(struct pci_dev *p, size_t *len) {
 }
 void nv_stub_pci_unmap_rom(struct pci_dev *p, void *rom) { (void)p; (void)rom; }
 
+/* 1.0.2: every register access goes through priv->hw.  The Phase 3 tests do
+ * not link nv_hw.c (that is Phase 4's file); they install this minimal
+ * operation table with the same BAR0 bounds check so nv_rd32/nv_wr32 keep
+ * working against the fake window. */
+static u32 t3_read32(struct nv_fermi_priv *p, u32 reg) {
+  if (!nv_bar0_range_ok(p, reg)) {
+    nv_bar0_bad_access(p, reg, "test-read");
+    return 0;
+  }
+  return *(const u32 *)((const u8 *)p->bar0 + reg);
+}
+
+static void t3_write32(struct nv_fermi_priv *p, u32 reg, u32 val) {
+  if (!nv_bar0_range_ok(p, reg)) {
+    nv_bar0_bad_access(p, reg, "test-write");
+    return;
+  }
+  *(u32 *)((u8 *)p->bar0 + reg) = val;
+}
+
+static void t3_mask32(struct nv_fermi_priv *p, u32 reg, u32 mask, u32 val) {
+  u32 tmp = t3_read32(p, reg);
+
+  t3_write32(p, reg, (tmp & ~mask) | (mask & val));
+}
+
+static const struct nv_hw_ops t3_hw_ops = {
+  .name = "host-test",
+  .read32 = t3_read32,
+  .write32 = t3_write32,
+  .mask32 = t3_mask32,
+};
+
 static void mmio_poke(u32 reg, u32 val) {
   *(u32 *)(fake_regs + reg) = val;
 }
@@ -224,6 +257,8 @@ static int setup_board(const u8 *img, size_t len)
   P->vbios_len = len;
   memset(fake_regs, 0, FAKE_SIZE);
   mutex_init(&P->i2c_lock);
+  mutex_init(&P->mon_lock);
+  P->hw = &t3_hw_ops;
   return 0;
 }
 

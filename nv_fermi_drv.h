@@ -11,7 +11,7 @@
 #include <linux/types.h>
 
 #define DRV_NAME "nv_fermi_drv"
-#define NV_FERMI_VERSION "1.0.1"
+#define NV_FERMI_VERSION "1.0.2"
 
 #define NV_VENDOR_ID_NVIDIA 0x10de
 
@@ -37,11 +37,15 @@
 /* Crystal reference on Fermi boards is 27 MHz. */
 #define NV_FERMI_CRYSTAL_KHZ 27000
 
-/* Phase 3 register window.  The I2C engine touches the NV50-style I2C data
- * registers (0x00e138 + drive * 0x18) and the shared-pad mux (0x00e500 +
- * share * 0x50); the GPIO sensing registers (0x00e104, 0x00e108, 0x00e280,
- * 0x00e284) and the DCB tables live far below this.  NV_BAR0_MIN_SIZE is the
- * BAR0 size the probe requires so every access is inside the mapping. */
+/* Register window.  1.0.2 adds the read-only clock monitor: the highest
+ * register it reads is 0x1373f0 (memory clock source select, a 32-bit
+ * access ends at 0x1373f4), so NV_BAR0_MIN_SIZE = 0x138000 still covers
+ * every access.  The I2C engine touches the NV50-style I2C data registers
+ * (0x00e138 + drive * 0x18) and the shared-pad mux (0x00e500 + share *
+ * 0x50); the GPIO sensing registers (0x00e104, 0x00e108, 0x00e280,
+ * 0x00e284), the fuse block (0x021000/0x021100/0x022400), the thermal
+ * sensor (0x020008/0x02000c/0x020400) and the PWM controllers
+ * (0x00e100..0x00e128, 0x00e28c) live far below this. */
 #define NV_BAR0_MIN_SIZE 0x138000u
 
 /* ------------------------------------------------------------------ */
@@ -50,6 +54,17 @@
 #define NV_MAX_I2C_ENTRIES 32
 #define NV_MAX_GPIO_ENTRIES 64
 #define NV_MAX_I2C_BUSES 10
+#define NV_MAX_PSTATES 32
+/* Normalised voltage architecture limits.  Every VID value (0..255) and
+ * every vmap entry (0..255) can be represented, so a VBIOS table is never
+ * silently truncated: a table larger than the storage is rejected. */
+#define NV_MAX_VMAP_ENTRIES 256
+#define NV_MAX_VOLT_ENTRIES 256
+/* Sanity bounds for voltages stored in uV (0.1 V .. 2.0 V).  Values
+ * outside this window are treated as corrupted VBIOS data, not as real
+ * voltages. */
+#define NV_VOLT_UV_SANE_MIN 100000u
+#define NV_VOLT_UV_SANE_MAX 2000000u
 
 /* DCB I2C (CCB) access type, matches DCB 3.0 .. 4.0 type field */
 enum nv_i2c_type {
@@ -115,6 +130,239 @@ struct nv_bit_token {
 	u16 offset;
 };
 
+/* ------------------------------------------------------------------ */
+/*  Phase 4 (1.0.2): PERF / PSTATE table                               */
+/* ------------------------------------------------------------------ */
+
+/* Clock domains named by the PERF table sub-entries */
+enum nv_clk_domain {
+	NV_CLK_HUBK06 = 0,
+	NV_CLK_HUBK01,
+	NV_CLK_COPY,
+	NV_CLK_CORE,
+	NV_CLK_ROP,
+	NV_CLK_MEMORY,
+	NV_CLK_VDEC,
+	NV_CLK_PMU,
+	NV_CLK_HUBK07,
+	NV_CLK_DOMAIN_MAX,
+};
+
+/* How the raw PERF voltage byte is interpreted.  The raw VBIOS id is kept
+ * untouched in nv_pstate.voltage_id; the reference kind says whether it
+ * indexes the vmap table or is a voltage in 10 mV units.  Neither kind is a
+ * physical VID. */
+enum nv_volt_ref {
+	NV_VOLT_REF_NONE = 0,
+	NV_VOLT_REF_LEGACY_ID, /* PERF < 0x40, or no vmap: 10 mV units */
+	NV_VOLT_REF_VMAP_ID,   /* PERF 0x40 byte indexes the vmap table */
+};
+
+struct nv_pstate {
+	u8 pstate;
+	u8 voltage_id; /* raw VBIOS voltage reference, never a physical VID */
+	u8 volt_ref;   /* enum nv_volt_ref */
+	/* PERF 4.0 (GF108) has no fan byte: the fan policy lives in the
+	 * separate fan table (BIT 'P' + 0x58).  Only the legacy PERF layouts
+	 * carry a fan mode in the entry itself. */
+	bool has_fan_mode;
+	u8 fan_mode;
+	u8 pcie_code;
+	bool uv_valid; /* uv/uv_min/uv_max resolved from VBIOS tables */
+	u32 uv;        /* normalised target voltage, uV */
+	u32 uv_min;    /* normalised range of this P-state, uV */
+	u32 uv_max;
+	int uv_error;  /* why the reference could not be resolved */
+	u32 freq[NV_CLK_DOMAIN_MAX]; /* kHz, 0 = not present in table */
+};
+
+/* Decoded vmap table (Nouveau nvbios_vmap, versions 0x10/0x20) */
+struct nv_vmap_entry {
+	u8 mode;      /* version 0x20 only, 0 for 0x10 */
+	u8 link;      /* linked vmap index, 0xff = none */
+	u32 min_uv;
+	u32 max_uv;
+	s32 arg[6];
+};
+
+struct nv_vmap_table {
+	bool present;
+	u8 version;
+	u8 hdr;
+	u8 cnt;
+	u8 len;
+	u8 max0;
+	u8 max1;
+	u8 max2;
+	struct nv_vmap_entry entries[NV_MAX_VMAP_ENTRIES];
+	int entry_count;
+	/* Non-zero when the VBIOS has a vmap table that could not be parsed.
+	 * PERF references then stay unresolved: they are vmap indices and must
+	 * not be reinterpreted as anything else. */
+	int parse_error;
+};
+
+/* Decoded voltage table (Nouveau nvbios_volt, versions 0x12/0x20/0x30/
+ * 0x40/0x50).  Entries map a physical VID to uV; this is the only place
+ * where the VID <-> voltage relationship comes from. */
+enum nv_volt_type {
+	NV_VOLT_TYPE_NONE = 0,
+	NV_VOLT_TYPE_GPIO,
+	NV_VOLT_TYPE_PWM,
+};
+
+struct nv_volt_entry {
+	u8 vid;
+	u32 uv;
+};
+
+struct nv_volt_table {
+	bool present;
+	u8 version;
+	u8 hdr;
+	u8 cnt;
+	u8 len;
+	enum nv_volt_type type;
+	bool ranged;
+	u8 vidmask;
+	bool vid_complete; /* every VID 0..vidmask has an exact uV point */
+	u32 base_uv;
+	/* The step is a SIGNED 16-bit field in the VBIOS (Nouveau:
+	 * "s16 step"): a negative step means the voltage falls as the VID
+	 * rises. */
+	s32 step_uv;
+	u32 min_uv;
+	u32 max_uv;
+	/* PWM control config (version 0x50, flag bit 0): parsed and reported,
+	 * never written. */
+	u32 pwm_freq_hz;
+	u32 pwm_range_uv;
+	/* GPIO control config for version 0x50 */
+	bool gpio_ranged_flag;
+	struct nv_volt_entry entries[NV_MAX_VOLT_ENTRIES];
+	int entry_count;
+};
+
+/* Capability discovery (read-only view).  Nothing here is enabled just
+ * because a table parsed; each boolean means the mechanism is fully
+ * understood from the VBIOS/DCB data.  In 1.0.2 these flags describe what
+ * the tables say; no voltage is ever written. */
+struct nv_volt_caps {
+	bool tables_parsed;
+	bool table_present;
+	enum nv_volt_type type;
+	bool gpio_understood; /* every VID line has a DCB GPIO entry */
+	bool pwm_understood;  /* PWM config parsed (never driven) */
+	bool representable;   /* every P-state target is an exact table point */
+	bool all_pstates_resolved;
+	u8 vidmask;
+	u32 min_uv;
+	u32 max_uv;
+	u32 pstate_min_uv;
+	u32 pstate_max_uv;
+	int error; /* first reason the voltage path is incomplete */
+};
+
+/* ------------------------------------------------------------------ */
+/*  Phase 4 (1.0.2): clock monitor                                     */
+/* ------------------------------------------------------------------ */
+
+/* Engine clock indices of the GF100-style clock controller (the PERF table
+ * numbers its sub-entries differently; clk.c maps between the two). */
+enum nv_clk_engine {
+	NV_CLK_ENG_CORE = 0x00,
+	NV_CLK_ENG_ROP = 0x01,
+	NV_CLK_ENG_HUBK07 = 0x02,
+	NV_CLK_ENG_HUBK06 = 0x07,
+	NV_CLK_ENG_HUBK01 = 0x08,
+	NV_CLK_ENG_COPY = 0x09,
+	NV_CLK_ENG_PMU = 0x0c,
+	NV_CLK_ENG_VDEC = 0x0e,
+};
+
+/* Engine clock indices used by the hardware go up to 0x0e. */
+#define NV_CLK_ENG_MAX 16
+/* Engine PLL blocks 0x137000 .. 0x1370e0 (idx 0..7). */
+#define NV_CLK_PLL_MAX 8
+
+/* The monitor only checks that an already-enabled PLL reports its lock bit;
+ * it never waits for a PLL it did not program.  A short bounded poll keeps a
+ * sysfs read from stalling on a dead PLL. */
+#define NV_CLK_PLL_LOCK_TIMEOUT_US 2000u
+
+/* Live state of one engine clock domain (read-only). */
+struct nv_clk_domain_status {
+	u32 khz;          /* live frequency, 0 = not clocked */
+	u8 path;          /* 0 = divider path, 1 = PLL path */
+	u8 source;        /* dsrc bits 0..1: 0 crystal, 2 = 100 MHz, 3 = VCO */
+	u8 pll_idx;       /* engine PLL index used, 0xff = none */
+	bool pll_enabled;
+	bool pll_locked;
+	u32 divider;      /* effective divider (0 = output divider disabled) */
+	u32 dsrc_raw;     /* 0x137160 + idx*4 */
+	u32 ddiv_raw;     /* 0x1371d0 + idx*4 */
+	u32 mdiv_raw;     /* 0x137250 + idx*4 */
+};
+
+struct nv_clk_status {
+	u32 crystal_khz;
+	u32 sppll_khz[2];
+	bool sppll_enabled[2];
+	u32 core_khz;
+	u32 gpc_khz;       /* on GF108 the GPC domain is engine 0 (core) */
+	u32 mem_khz;
+	bool mem_pll_selected; /* 0x1373f0 bit1 */
+	bool mpll_enabled;
+	bool mpll_locked;
+	u32 mpll_khz;
+	u32 mem_src_raw;   /* 0x137300 */
+	u32 mem_div_raw;   /* 0x137310 */
+	u8 mem_source;     /* mem_src bits 0..1 */
+	u32 mem_divider;   /* effective memory divider, 0 = disabled */
+	struct nv_clk_domain_status eng[NV_CLK_ENG_MAX];
+	bool pll_lock_timeout; /* an enabled PLL did not report lock in time */
+};
+
+/* ------------------------------------------------------------------ */
+/*  Phase 4 (1.0.2): thermal monitor                                   */
+/* ------------------------------------------------------------------ */
+
+enum nv_therm_state {
+	NV_THERM_OK = 0,
+	NV_THERM_WARN,
+	NV_THERM_CRITICAL,
+	NV_THERM_ERROR, /* no usable reading */
+};
+
+struct nv_therm_status {
+	bool fused;      /* fuse 0x1a8 says the sensor exists */
+	bool ready;      /* sensor enabled and readable */
+	bool valid;      /* temp_c holds a plausible reading */
+	int temp_c;
+	u32 last_raw;
+	int last_error;  /* errno of the last failed read, 0 = none */
+	u32 reads;
+	u32 errors;
+	int warn_c;      /* monitor thresholds, not hardware limits */
+	int max_c;
+	enum nv_therm_state state;
+};
+
+/* Decoded VBIOS fan table (BIT 'P' v2 + 0x58, version 0x10).  Read-only:
+ * 1.0.2 reports what the table says and never drives the fan PWM. */
+struct nv_fan_table {
+	bool present;
+	u8 version;
+	u8 type; /* 0 toggle, 1/2 PWM */
+	u8 min_duty;
+	u8 max_duty;
+	u32 pwm_freq_hz;
+};
+
+/* ------------------------------------------------------------------ */
+/*  Phase 4 (1.0.2): hardware abstraction layer                        */
+/* ------------------------------------------------------------------ */
+
 /* One usable bit-banged I2C bus (also registered with the kernel I2C core) */
 struct nv_i2c_bus {
 	struct nv_fermi_priv *priv;
@@ -128,10 +376,51 @@ struct nv_i2c_bus {
 	char name[24];
 };
 
+struct nv_fermi_priv;
+
+/* The hardware abstraction layer.  Every hardware operation goes through
+ * this table: the monitor code calls nv_hal_*(), and the register accessors
+ * nv_rd32/nv_wr32/nv_mask32 dispatch to read32/write32/mask32.  There is no
+ * direct-ioread fallback: a missing callback is a capability error
+ * (-EOPNOTSUPP), never permission to touch GF108 BAR0.
+ *
+ * 1.0.2 is read-only.  The GF108 table implements the read operations and
+ * the register accessors (the accessors are still needed by the I2C engine
+ * and by the thermal sensor's read-support writes); set_clock, set_voltage
+ * and set_fan are NULL, so any request is refused with -EOPNOTSUPP after
+ * the write gate (see nv_hal_write_gate()). */
+struct nv_hw_ops {
+	const char *name;
+	u32 (*read32)(struct nv_fermi_priv *priv, u32 reg);
+	void (*write32)(struct nv_fermi_priv *priv, u32 reg, u32 val);
+	void (*mask32)(struct nv_fermi_priv *priv, u32 reg, u32 mask, u32 val);
+	int (*read_clock)(struct nv_fermi_priv *priv, u32 *core_khz,
+			  u32 *mem_khz);
+	u32 (*domain_khz)(struct nv_fermi_priv *priv, int dom);
+	int (*domain_engine)(int dom);
+	int (*clock_status)(struct nv_fermi_priv *priv,
+			    struct nv_clk_status *out);
+	int (*read_voltage)(struct nv_fermi_priv *priv, u32 *uv);
+	int (*voltage_capabilities)(struct nv_fermi_priv *priv,
+				    struct nv_volt_caps *out);
+	int (*read_temperature)(struct nv_fermi_priv *priv, int *temp_c);
+	int (*thermal_status)(struct nv_fermi_priv *priv,
+			      struct nv_therm_status *out);
+	/* State-changing operations: not implemented in 1.0.2 (NULL). */
+	int (*set_clock)(struct nv_fermi_priv *priv, int dom, u32 target_khz,
+			 u32 *actual_khz);
+	int (*set_voltage)(struct nv_fermi_priv *priv, u32 uv);
+	int (*set_fan)(struct nv_fermi_priv *priv, int percent);
+};
+
 struct nv_fermi_priv {
 	struct pci_dev *pdev;
 	void __iomem *bar0;
 	resource_size_t bar0_len;
+
+	/* 1.0.2: the hardware abstraction layer and the monitor lock */
+	const struct nv_hw_ops *hw;
+	struct mutex mon_lock;
 
 	u8 *vbios;
 	size_t vbios_len;
@@ -156,15 +445,71 @@ struct nv_fermi_priv {
 	u32 crystal_khz;
 	bool i2c_ready;
 
-	/* MMIO bounds fault (set by nv_rd32/nv_wr32/nv_mask32 when a register
-	 * access would leave BAR0; probe aborts if it is set) */
+	/* Phase 4 (1.0.2): parsed PSTATE profiles */
+	struct nv_pstate pstates[NV_MAX_PSTATES];
+	int pstate_count;
+
+	/* Phase 4 (1.0.2): decoded VBIOS voltage tables */
+	struct nv_vmap_table vmap;
+	struct nv_volt_table volt_table;
+	bool volt_tables_parsed;
+	u8 vid_mask;
+	bool volt_ready;
+	/* Chip speedo value read from the fuse block (0x1cc); -1 = unknown. */
+	int speedo;
+	/* PWM voltage regulator (voltage table type PWM), read-only view */
+	bool volt_is_pwm;
+	int pwm_line;
+	u32 pwm_ctrl;
+	u32 pwm_bit;
+	u32 pwm_idx;
+	u32 pwm_divs;
+	u32 pwm_lo_uv;
+	u32 pwm_hi_uv;
+
+	/* Phase 4 (1.0.2): thermal monitor */
+	bool therm_fused;
+	bool therm_ready;
+	int temp_c;
+	u32 therm_last_raw;
+	u32 therm_reads;
+	u32 therm_errors;
+	int therm_last_error;
+	struct nv_fan_table fan_table;
+
+	/* Phase 4 (1.0.2): MMIO bounds fault (set by the register accessors
+	 * when an access would leave BAR0; probe aborts if it is set) */
 	bool mmio_fault;
 	u32 mmio_fault_reg;
+
+	/* Phase 4 (1.0.2): critical hardware fault.  A latched fault blocks
+	 * every state-changing operation (-EHWPOISON) until the module is
+	 * reloaded; the read-only monitor keeps working. */
+	bool hw_fault;
+	const char *hw_fault_reason;
+	int hw_fault_err;
+	int hw_fault_aux_err;
+
+	/* Phase 4 (1.0.2): state-changing hardware writes are disabled by
+	 * default.  The value is the boot default copied from the module
+	 * parameter; 1.0.2 has no write implementation behind it. */
+	bool hw_write_enable;
 };
 
-/* Bounds-checked MMIO access.  Every register access goes through these
- * helpers; an access that would leave BAR0 does not touch the hardware and
- * latches mmio_fault. */
+/* Record a critical hardware fault; the first fault wins.  The safe state is
+ * "no state-changing writes at all": the write gate is closed as well. */
+static inline void nv_fermi_hw_fault_set(struct nv_fermi_priv *priv,
+					 const char *reason, int err, int aux_err) {
+	if (!priv->hw_fault) {
+		priv->hw_fault_reason = reason;
+		priv->hw_fault_err = err;
+		priv->hw_fault_aux_err = aux_err;
+	}
+	priv->hw_fault = true;
+	priv->hw_write_enable = false;
+}
+
+/* True when [reg, reg + 4) lies completely inside the mapped BAR0. */
 static inline bool nv_bar0_range_ok(struct nv_fermi_priv *priv, u32 reg) {
 	return priv->bar0 && (u64)reg + 4ull <= (u64)priv->bar0_len;
 }
@@ -175,37 +520,47 @@ static inline void nv_bar0_bad_access(struct nv_fermi_priv *priv, u32 reg,
 		priv->mmio_fault = true;
 		priv->mmio_fault_reg = reg;
 	}
+	/* An out-of-range access is not just a log line: the value returned
+	 * to the caller is not hardware data, so the fault is latched and
+	 * the state is treated as critical until the module is reloaded. */
+	nv_fermi_hw_fault_set(priv, "mmio_out_of_bounds", -EIO, (int)reg);
 	pr_err_ratelimited(DRV_NAME ": %s: register 0x%06x (+4) is outside "
 			   "BAR0 (%llu bytes)\n", op, reg,
 			   (unsigned long long)priv->bar0_len);
 }
 
+static inline void nv_hal_missing_mmio(struct nv_fermi_priv *priv, u32 reg,
+				       const char *op) {
+	nv_fermi_hw_fault_set(priv, "hal_missing_mmio", -EOPNOTSUPP, (int)reg);
+	pr_err_ratelimited(DRV_NAME ": %s: no MMIO callback for register "
+			   "0x%06x\n", op, reg);
+}
+
+/* Every register access goes through the active nv_hw_ops table.  There is
+ * deliberately no direct-ioread/iowrite fallback. */
 static inline u32 nv_rd32(struct nv_fermi_priv *priv, u32 reg) {
-	if (!nv_bar0_range_ok(priv, reg)) {
-		nv_bar0_bad_access(priv, reg, "read");
+	if (!priv->hw || !priv->hw->read32) {
+		nv_hal_missing_mmio(priv, reg, "read");
 		return 0;
 	}
-	return ioread32(priv->bar0 + reg);
+	return priv->hw->read32(priv, reg);
 }
 
 static inline void nv_wr32(struct nv_fermi_priv *priv, u32 reg, u32 val) {
-	if (!nv_bar0_range_ok(priv, reg)) {
-		nv_bar0_bad_access(priv, reg, "write");
+	if (!priv->hw || !priv->hw->write32) {
+		nv_hal_missing_mmio(priv, reg, "write");
 		return;
 	}
-	iowrite32(val, priv->bar0 + reg);
+	priv->hw->write32(priv, reg, val);
 }
 
 static inline void nv_mask32(struct nv_fermi_priv *priv, u32 reg, u32 mask,
 			     u32 val) {
-	u32 tmp;
-
-	if (!nv_bar0_range_ok(priv, reg)) {
-		nv_bar0_bad_access(priv, reg, "mask-write");
+	if (!priv->hw || !priv->hw->mask32) {
+		nv_hal_missing_mmio(priv, reg, "mask-write");
 		return;
 	}
-	tmp = ioread32(priv->bar0 + reg);
-	iowrite32((tmp & ~mask) | (mask & val), priv->bar0 + reg);
+	priv->hw->mask32(priv, reg, mask, val);
 }
 
 /* Bounds-checked little-endian VBIOS readers */
@@ -258,5 +613,88 @@ int nv_fermi_i2c_xfer(struct nv_fermi_priv *priv, struct nv_i2c_bus *bus,
 		      struct i2c_msg *msgs, int num);
 int nv_fermi_i2c_read_regs(struct nv_fermi_priv *priv, struct nv_i2c_bus *bus,
 			   u8 addr, u8 reg, u8 *buf, int len);
+
+/* nv_hw.c - hardware abstraction layer */
+int nv_fermi_hw_init(struct nv_fermi_priv *priv);
+const struct nv_hw_ops *nv_fermi_hw_gf108(void);
+
+int nv_hal_read_clock(struct nv_fermi_priv *priv, u32 *core_khz,
+		      u32 *mem_khz);
+int nv_hal_domain_khz(struct nv_fermi_priv *priv, int dom, u32 *khz);
+int nv_hal_domain_engine(struct nv_fermi_priv *priv, int dom);
+int nv_hal_clock_status(struct nv_fermi_priv *priv,
+			struct nv_clk_status *out);
+int nv_hal_read_voltage(struct nv_fermi_priv *priv, u32 *uv);
+int nv_hal_voltage_capabilities(struct nv_fermi_priv *priv,
+				struct nv_volt_caps *out);
+int nv_hal_read_temperature(struct nv_fermi_priv *priv, int *temp_c);
+int nv_hal_thermal_status(struct nv_fermi_priv *priv,
+			  struct nv_therm_status *out);
+/* Write gate: -EPERM while hardware writes are disabled (the default),
+ * -EHWPOISON after a latched hardware fault, -EIO after an MMIO fault. */
+int nv_hal_write_gate(struct nv_fermi_priv *priv, const char *what);
+int nv_hal_set_clock(struct nv_fermi_priv *priv, int dom, u32 target_khz,
+		     u32 *actual_khz);
+int nv_hal_set_voltage(struct nv_fermi_priv *priv, u32 uv);
+int nv_hal_set_fan(struct nv_fermi_priv *priv, int percent);
+/* Hardware readback: read a register and compare the masked value with
+ * what was expected.  Returns 0 on a match, -EIO on a mismatch or MMIO
+ * fault, and stores the value actually read in *actual. */
+int nv_hal_readback(struct nv_fermi_priv *priv, u32 reg, u32 mask, u32 expect,
+		    u32 *actual);
+
+/* pstate.c - PERF/PSTATE table parser (read-only) */
+int nv_fermi_parse_perf(struct nv_fermi_priv *priv);
+const char *nv_fermi_clk_domain_name(int dom);
+const struct nv_pstate *nv_fermi_pstate_find(struct nv_fermi_priv *priv,
+					     u8 id);
+
+/* clk.c - clock monitor (read-only) */
+void nv_fermi_log_clocks(struct nv_fermi_priv *priv);
+u32 nv_fermi_clk_core_khz(struct nv_fermi_priv *priv);
+u32 nv_fermi_clk_mem_khz(struct nv_fermi_priv *priv);
+u32 nv_fermi_clk_domain_khz(struct nv_fermi_priv *priv, int dom);
+int nv_fermi_clk_domain_engine(int dom);
+int nv_fermi_clk_status(struct nv_fermi_priv *priv,
+			struct nv_clk_status *out);
+int nv_fermi_clk_pll_lock(struct nv_fermi_priv *priv, u32 pll_reg,
+			  u32 timeout_us, bool *locked);
+
+/* voltbios.c - VBIOS voltage table / vmap parsers (read-only) */
+int nv_fermi_parse_volt_tables(struct nv_fermi_priv *priv);
+int nv_fermi_volt_table_lookup_uv(struct nv_fermi_priv *priv, u8 vid,
+				  u32 *uv);
+int nv_fermi_volt_table_lookup_vid(struct nv_fermi_priv *priv, u32 uv,
+				   u8 *vid);
+int nv_fermi_voltage_resolve(struct nv_fermi_priv *priv, u8 voltage_id,
+			     enum nv_volt_ref ref, u32 *out_uv);
+int nv_fermi_voltage_resolve_range(struct nv_fermi_priv *priv, u8 voltage_id,
+				   enum nv_volt_ref ref, u32 *out_uv,
+				   u32 *out_min, u32 *out_max);
+int nv_fermi_voltage_resolve_pstate(struct nv_fermi_priv *priv,
+				    const struct nv_pstate *ps, u32 *out_uv);
+int nv_fermi_voltage_capabilities(struct nv_fermi_priv *priv,
+				  struct nv_volt_caps *out);
+
+/* volt.c - voltage monitor (read-only) */
+int nv_fermi_volt_init(struct nv_fermi_priv *priv);
+int nv_fermi_volt_get(struct nv_fermi_priv *priv);
+int nv_fermi_voltage_get_uv(struct nv_fermi_priv *priv, u32 *out_uv);
+int nv_fermi_pwm_volt_get_duty(struct nv_fermi_priv *priv, u32 *duty,
+			       u32 *divs);
+
+/* therm.c - thermal monitor and read-only fan table decode */
+int nv_fermi_fuse_read(struct nv_fermi_priv *priv, u32 addr, u32 *out);
+int nv_fermi_therm_init(struct nv_fermi_priv *priv);
+int nv_fermi_temp_c(struct nv_fermi_priv *priv);
+int nv_fermi_therm_status(struct nv_fermi_priv *priv,
+			  struct nv_therm_status *out);
+int nv_fermi_parse_fan_table(struct nv_fermi_priv *priv);
+int nv_fermi_pwm_info(u8 line, u32 *ctrl, u32 *bit, u32 *idx);
+u32 nv_fermi_pwm_clock(struct nv_fermi_priv *priv);
+
+/* sysfs.c - read-only telemetry interface */
+extern const struct attribute_group nv_fermi_attr_group;
+extern const struct attribute_group *nv_fermi_attr_groups[];
 
 #endif /* NV_FERMI_DRV_H */

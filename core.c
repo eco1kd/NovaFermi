@@ -1,11 +1,24 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * NovaFermi - PCI glue (Phase 3).
+ * NovaFermi - PCI glue (Phase 4 / 1.0.2, read-only monitor layer).
  *
- * Only BAR0 (the MMIO register window) is requested and mapped.  There is no
- * DMA and no framebuffer code; ownership of the display stays with whatever
- * driver the user leaves bound to the GPU.  Probe reads the VBIOS, decodes the
- * DCB, GPIO and I2C/CCB tables, and registers the bit-banged I2C adapters.
+ * Built on the 1.0.1 PCI/VBIOS/DCB/GPIO/I2C core.  1.0.2 adds, without
+ * taking ownership of the display:
+ *   - the hardware abstraction layer (nv_hw.c): every register access and
+ *     every hardware operation goes through priv->hw;
+ *   - the read-only VBIOS PERF/P-state parser (pstate.c);
+ *   - the clock monitor (clk.c), the voltage monitor (volt.c +
+ *     voltbios.c) and the thermal monitor (therm.c);
+ *   - the read-only sysfs telemetry interface (sysfs.c), attached through
+ *     driver.dev_groups;
+ *   - the safety rules: MMIO bounds checking on every access, bounded PLL
+ *     lock polling, hardware readback after the few read-support writes,
+ *     a latched hw_fault, and hardware writes disabled by default.
+ *
+ * 1.0.2 does not change clocks, voltages, fan or P-states: the HAL has no
+ * write callback and hw_write_enable defaults to 0.  The only register
+ * writes in the whole driver are the I2C pad/bus operations and the thermal
+ * sensor's read-support writes (fuse window, sensor setup).
  */
 #include <linux/module.h>
 #include <linux/pci.h>
@@ -23,6 +36,19 @@ static const struct pci_device_id nv_fermi_pci_ids[] = {
 };
 MODULE_DEVICE_TABLE(pci, nv_fermi_pci_ids);
 
+/* Hardware write gate.  Boot default for priv->hw_write_enable: 0 = closed.
+ * In 1.0.2 there is no state-changing write behind the gate (set_clock,
+ * set_voltage and set_fan are NULL in the GF108 table), so the parameter
+ * only records intent; it cannot enable a write that does not exist. */
+static bool nv_fermi_hw_write_enable;
+module_param_named(hw_write_enable, nv_fermi_hw_write_enable, bool, 0444);
+MODULE_PARM_DESC(hw_write_enable,
+		 "Write gate for state-changing hardware operations (default "
+		 "0 = disabled). 1.0.2 is read-only: no clock/voltage/fan "
+		 "write exists, so every such call returns -EOPNOTSUPP even "
+		 "with 1. It does not gate the read-support writes (fuse "
+		 "window, sensor setup, I2C)");
+
 /* Single teardown path: unmaps what was mapped, releases BAR0's region and
  * disables the device.  Safe to call with a partially set-up device. */
 static void nv_fermi_release(struct nv_fermi_priv *priv)
@@ -39,6 +65,22 @@ static void nv_fermi_release(struct nv_fermi_priv *priv)
 	pci_disable_device(pdev);
 }
 
+/* Re-read everything the monitor derives from hardware/VBIOS after a
+ * suspend: the sensor setup the GPU reset cleared and the clock/voltage
+ * state.  Nothing is written to clocks, voltages or the fan. */
+static int nv_fermi_monitor_resume(struct nv_fermi_priv *priv)
+{
+	int ret;
+
+	ret = nv_fermi_therm_init(priv);
+	if (ret)
+		pr_warn(DRV_NAME ": resume: thermal sensor re-init failed (%d)\n",
+			ret);
+	(void)nv_fermi_volt_init(priv);
+	nv_fermi_log_clocks(priv);
+	return priv->mmio_fault ? -EIO : 0;
+}
+
 static int nv_fermi_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
 	struct nv_fermi_priv *priv;
@@ -53,6 +95,11 @@ static int nv_fermi_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		return -ENOMEM;
 	priv->pdev = pdev;
 	mutex_init(&priv->i2c_lock);
+	mutex_init(&priv->mon_lock);
+	/* The GF108 operation table is installed before any register access:
+	 * nv_rd32()/nv_wr32() have no direct-ioread fallback. */
+	nv_fermi_hw_init(priv);
+	priv->hw_write_enable = nv_fermi_hw_write_enable;
 	pci_set_drvdata(pdev, priv);
 
 	ret = pci_enable_device(pdev);
@@ -99,7 +146,7 @@ static int nv_fermi_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 
 	ret = nv_fermi_read_vbios(priv);
 	if (ret) {
-		pr_warn(DRV_NAME ": VBIOS read failed (code %d) -- BIT/DCB parsing skipped\n", ret);
+		pr_warn(DRV_NAME ": VBIOS read failed (code %d) -- BIT/DCB/PERF parsing skipped\n", ret);
 	} else {
 		if (nv_fermi_parse_dcb(priv, &priv->dcb) == 0) {
 			priv->dcb_valid = true;
@@ -110,6 +157,16 @@ static int nv_fermi_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	}
 
 	(void)nv_fermi_i2c_init(priv);
+
+	/* Phase 4 (1.0.2): read-only monitor layer.  Each step is independent:
+	 * a missing table or sensor is reported and the rest keeps working. */
+	(void)nv_fermi_parse_perf(priv);
+	nv_fermi_log_clocks(priv);
+	if (nv_fermi_volt_init(priv))
+		pr_info(DRV_NAME ": voltage monitor unavailable; reported as such\n");
+	if (nv_fermi_therm_init(priv))
+		pr_info(DRV_NAME ": thermal monitor unavailable; reported as such\n");
+	(void)nv_fermi_parse_fan_table(priv);
 
 	if (priv->mmio_fault) {
 		pr_err(DRV_NAME ": probe aborted: MMIO register 0x%06x (+4) is outside BAR0 (%llu bytes)\n",
@@ -145,7 +202,7 @@ static void nv_fermi_remove(struct pci_dev *pdev)
 
 /* Suspend/resume: the I2C adapters stay registered (no delete/re-add, no
  * renumbering); only the pad mux and bus latch the GPU reset cleared are
- * restored on resume. */
+ * restored on resume, then the monitor re-reads its state. */
 static int nv_fermi_suspend_dev(struct device *dev)
 {
 	struct nv_fermi_priv *priv = dev_get_drvdata(dev);
@@ -159,6 +216,7 @@ static int nv_fermi_suspend_dev(struct device *dev)
 static int nv_fermi_resume_dev(struct device *dev)
 {
 	struct nv_fermi_priv *priv = dev_get_drvdata(dev);
+	u32 boot0;
 	int ret;
 
 	if (!priv)
@@ -168,7 +226,21 @@ static int nv_fermi_resume_dev(struct device *dev)
 		pr_warn(DRV_NAME ": resume: pci_set_power_state(D0) failed (%d)\n",
 			ret);
 	pci_restore_state(priv->pdev);
+
+	/* Validate that the card really came back before trusting any
+	 * register again (same check as probe). */
+	boot0 = nv_rd32(priv, NV_PMC_BOOT_0);
+	if (boot0 == 0xffffffffu || NV_BOOT0_CHIPSET(boot0) != NV_CHIPSET_GF108) {
+		pr_err(DRV_NAME ": resume: NV_PMC_BOOT_0=0x%08x is not a GF108; refusing to re-read the GPU\n",
+		       boot0);
+		nv_fermi_hw_fault_set(priv, "resume_boot0", -ENODEV, 0);
+		return -ENODEV;
+	}
+
 	nv_fermi_i2c_resume(priv);
+	ret = nv_fermi_monitor_resume(priv);
+	if (ret)
+		pr_warn(DRV_NAME ": resume: monitor re-read incomplete (%d)\n", ret);
 	return ret;
 }
 
@@ -182,6 +254,7 @@ static struct pci_driver nv_fermi_pci_driver = {
 	.remove   = nv_fermi_remove,
 	.driver = {
 		.pm        = &nv_fermi_pm_ops,
+		.dev_groups = nv_fermi_attr_groups,
 	},
 };
 
@@ -189,9 +262,10 @@ static int __init nv_fermi_init(void)
 {
 	int ret;
 
-	pr_info(DRV_NAME ": loading module %s (Fermi/GF108, Phase 3: VBIOS, DCB,\n"
-		"GPIO tables and I2C engine; supported ids: 10de:0de1 GT 430, "
-		"10de:0f00 GT 630/GF108)\n", NV_FERMI_VERSION);
+	pr_info(DRV_NAME ": loading module %s (Fermi/GF108, Phase 4: HAL, "
+		"PERF/P-state parser, clock/voltage/thermal monitors, read-only "
+		"sysfs; supported ids: 10de:0de1 GT 430, 10de:0f00 GT 630/GF108)\n",
+		NV_FERMI_VERSION);
 
 	ret = pci_register_driver(&nv_fermi_pci_driver);
 	if (ret) {
@@ -213,5 +287,5 @@ module_exit(nv_fermi_exit);
 
 MODULE_LICENSE("GPL v2");
 MODULE_AUTHOR("eco1kd");
-MODULE_DESCRIPTION("Out-of-tree driver for NVIDIA Fermi GF108 (GT 430 / GT 630) - Phase 3: VBIOS/DCB/GPIO table decoding and the bit-banged I2C engine");
+MODULE_DESCRIPTION("Out-of-tree read-only monitor driver for NVIDIA Fermi GF108 (GT 430 / GT 630): HAL, VBIOS PERF/P-state, clock/voltage/thermal monitors, sysfs telemetry");
 MODULE_VERSION(NV_FERMI_VERSION);

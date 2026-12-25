@@ -1,330 +1,410 @@
-# NovaFermi 1.0.1
+# NovaFermi 1.0.2 (GF108: GeForce GT 430 / GT 630)
 
-An independent, out-of-tree Linux kernel module for NVIDIA Fermi-architecture GPUs — the GeForce GT 430 and GeForce GT 630 (GF108 chip).
-
-Version **1.0.1** is the current release and completes the Phase 3 layer of the driver: PCI glue and chip detection, bounds-checked register access, VBIOS (BIT/DCB) parsing, DCB I2C (CCB) and GPIO table decoding, read-only GPIO sensing, and the bit-banged I2C/SMBus engine that exports the card's I2C buses as kernel I2C adapters. It deliberately contains **no** hardware abstraction layer (`nv_hw_ops` / `nv_hal_*`), **no** power management or reclocking (no PLL/clock, DRAM, voltage, P-state, thermal, fan, governor or PM daemon code) and **no** display code (no EDID parser, connector metadata, display HAL or KMS model). There is no DRM/KMS registration, no framebuffer and no sysfs/hwmon interface.
-
-So far the project has had exactly two releases: **1.0** (the initial baseline) and **1.0.1** (this release, which finishes Phase 3). See [Version history](#version-history) for what each one contains and how they differ.
-
-## Contents
-
-- [Release at a glance](#release-at-a-glance)
-- [Overview](#overview)
-- [Scope](#scope)
-- [Target hardware](#target-hardware)
-- [Source layout](#source-layout)
-- [How the driver works](#how-the-driver-works)
-- [Current status](#current-status)
-- [Testing](#testing)
-- [Building](#building)
-- [Loading the module](#loading-the-module)
-- [Module parameters](#module-parameters)
-- [Working with the I2C buses](#working-with-the-i2c-buses)
-- [Viewing logs](#viewing-logs)
-- [Unloading the module](#unloading-the-module)
-- [Warning](#warning)
-- [Version history](#version-history)
-- [License](#license)
-
-## Release at a glance
+Out-of-tree Linux driver for NVIDIA Fermi GF108 boards, built on the 1.0.1
+tree.  1.0.2 adds a hardware abstraction layer (HAL), a VBIOS PERF/P-state
+parser, clock / voltage / thermal monitors and a read-only sysfs interface.
+It is a **monitor release**: no clock, voltage, fan or P-state is changed.
 
 | | |
 |---|---|
-| Version | 1.0.1 |
-| Previous release | 1.0 |
-| Scope | Phase 3 complete: VBIOS/DCB, DCB I2C (CCB) and GPIO tables, bit-banged I2C/SMBus engine, kernel I2C adapters, MMIO safety, host tests |
-| Supported devices | `10de:0de1` (GeForce GT 430), `10de:0f00` (GeForce GT 630, GF108 variant) |
-| Not included | HAL, power management / reclocking, display (EDID, connector, KMS) |
-| Host tests | 105 checks, 0 failures; `WERROR=1` clean |
-| Still pending | real kernel Kbuild compilation, GF108 hardware validation |
+| Version | 1.0.2 (Phase 4 layer on 1.0.1) |
+| Supported ids | `10de:0de1` GT 430 (GF108), `10de:0f00` GT 630 / GF108 |
+| Changes operating state | no (no clock / voltage / fan / P-state write) |
+| MMIO writes | only read-support writes - see below |
+| sysfs | 11 attributes, all 0444 (no `store()`) |
+| Host tests | `WERROR=1 sh tests/run_host_tests.sh` - pass |
+| Real hardware | **not tested on a real GF108 card** |
 
-## Overview
+## Contents
 
-Phase 3 is the "describe the card truthfully" layer of NovaFermi: it reads the hardware tables, decodes them, and exposes the board's I2C buses — and nothing else. Every write the driver performs is limited to the I2C pad multiplexer and the I2C bit-bang data register; clocks, voltages, fan control and P-states are never touched.
+1. [What "read-only" means in 1.0.2](#1-what-read-only-means-in-102)
+2. [Architecture](#2-architecture)
+3. [Register and VBIOS map](#3-register-and-vbios-map)
+4. [sysfs reference](#4-sysfs-reference)
+5. [Module parameters](#5-module-parameters)
+6. [Error codes and behaviour](#6-error-codes-and-behaviour)
+7. [Probe, suspend, resume](#7-probe-suspend-resume)
+8. [Safety rules](#8-safety-rules)
+9. [What changed vs 1.0.1](#9-what-changed-vs-101)
+10. [Verification status](#10-verification-status)
+11. [Build, install, test](#11-build-install-test)
+12. [Limitations](#12-limitations)
 
-Version 1.0.1 completes the Phase 3 I2C/GPIO implementation:
+## 1. What "read-only" means in 1.0.2
 
-- DCB I2C/CCB table decoding (all access types, DCB 3.0 .. 4.1) and the separate I2C devices table.
-- DCB GPIO table parsing (all three entry formats), lookup by function id and read-only GPIO line sensing, including the VID byte from the VID0..VID7 GPIO lines.
-- The bit-banged I2C/SMBus engine (NV50-style data registers, G94 shared pads, timeouts, mutex).
-- Kernel I2C adapter registration, one adapter per usable bus (`/dev/i2c-N`).
-- MMIO bounds checking and its safety mechanisms (`NV_BAR0_MIN_SIZE`, no out-of-range access, latched `mmio_fault`, probe abort on a fault during probe).
-- Host-side regression tests (`tests/test_phase3.c`, 105 checks).
+1.0.2 never changes the GPU's operating state: it does not program clocks
+(PLL, dividers, source select), does not write the voltage regulator (VID
+GPIO outputs, PWM duty), does not drive the fan and does not switch
+P-states.  The HAL has no `set_clock` / `set_voltage` / `set_fan` callback,
+the write gate (`hw_write_enable`) defaults to 0, and sysfs has no `store()`
+at all.
 
-## Scope
+1.0.2 is **not write-free on MMIO**.  Some things cannot be read without
+first writing a register.  These are *read-support* writes: they open a fuse
+window, select a fuse word, enable the temperature sensor, or toggle an I2C
+line.  They never change a clock, a voltage or the fan.
 
-Present in 1.0.1:
+### 1.1 MMIO writes that exist in 1.0.2 (complete list)
 
-- PCI driver for `10de:0de1` (GT 430) and `10de:0f00` (GT 630, GF108 variant).
-- BAR0 mapping, bounds-checked register access and the `NV_PMC_BOOT_0` chipset gate (GF108 = `0xC1`).
-- VBIOS read, BIT header/token parsing, DCB header parsing and signature check.
-- DCB I2C (CCB) table decoding (DCB 3.0 .. 4.1) and the "I2C devices" table decode; bus lookup by index.
-- DCB GPIO table decoding (entry formats < 0x40, 0x40, 0x41), lookup by function id, read-only GPIO line sensing, VID byte reconstruction.
-- Bit-banged I2C/SMBus master, one kernel I2C adapter per usable bus (`/dev/i2c-N`).
-- Simple suspend/resume hooks (adapters stay registered; the pad state is restored on resume).
+| Code | Registers | Purpose | When | Gated by |
+|---|---|---|---|---|
+| `therm.c` `nv_fermi_fuse_read()` | `0x022400` (enable bit `0x800`), `0x021000` (select bit `0x1`); both restored to their previous values | open the fuse window, select one fuse word, read it, restore | fuse `0x1cc` (speedo) during voltage init; fuse `0x1a8` (sensor present) during thermal init | always - a fuse cannot be read otherwise |
+| `therm.c` `nv_fermi_therm_init()` | `0x020008` (mask `0x80008000` -> `0x80000000`), `0x02000c` (mask `0x80000003` -> `0`) | one-time GF108 temperature sensor setup | probe and resume | `therm_sensor_enable=1` (default) |
+| `i2c.c` (from 1.0.1) | `0x00e138 + drive*0x18` | bit-banged I2C data latch (SCL/SDA) | every I2C transfer; idle level at init/resume | `i2c_enable=1` (default) |
+| `i2c.c` (from 1.0.1) | `0x00e500 + share*0x50` | shared/hybrid pad mux switched to I2C mode | bus creation, resume | only for CCB entries with `share != 0xff` |
 
-Deliberately not part of NovaFermi (neither in 1.0 nor in 1.0.1):
+Notes:
 
-- An `nv_hw_ops` / `nv_hal_*` hardware abstraction layer.
-- Power management and reclocking: PLL/clock, DRAM window, voltage, P-state, thermal, fan, governor, PM daemon, hwmon telemetry, write gates.
-- Display: EDID parser, DCB connector metadata, display HAL, software KMS model, DRM/KMS registration.
+* The fuse-window write happens on every probe even when
+  `therm_sensor_enable=0` (the fuse has to be opened before it can be read).
+  `therm_sensor_enable=0` skips only the `0x020008` / `0x02000c` sensor
+  setup.
+* There is no other MMIO write in the tree: `clk.c`, `volt.c`, `voltbios.c`,
+  `pstate.c`, `sysfs.c` contain no write call at all.
 
-DP AUX access (`NVIO_AUX` entries are decoded but there is no AUX engine) and the NV04/NV4E legacy bit-bang paths (decoded only) are also outside this release.
+### 1.2 Registers 1.0.2 never writes
 
-## Target hardware
+* clock controller: `0x137000..` (engine PLLs, source select, dividers),
+  `0x132000` (memory PLL), `0x00e800` / `0x00e820` (SPPLL0/1),
+  `0x137300` / `0x137310` / `0x1373f0` (memory clock path)
+* voltage: VID GPIO outputs (the GPIO bank `0x00e104` / `0x00e108` /
+  `0x00e280` / `0x00e284` is only read), PWM duty/divider `0x00e114` /
+  `0x00e118`, PWM control `0x00e100` / `0x00e28c`
+* fan: fan PWM and tachometer registers
+* P-state / power-state / PMC registers
 
-| Parameter | Value |
-|---|---|
-| Card | GeForce GT 430 / GeForce GT 630 (GF108 variant) |
-| Chip | GF108 (Fermi, chipset id 0xC1) |
-| Vendor ID | 0x10de |
-| Device ID | 0x0de1 (GT 430), 0x0f00 (GT 630 GF108) |
+### 1.3 Readback of the read-support writes
 
-Only GF108-based cards are matched. As a second gate the probe reads `NV_PMC_BOOT_0` and returns `-ENODEV` (refusing the device before any VBIOS, I2C or GPIO code runs) unless the chipset field is GF108 (`0xC1`).
+* fuse window: after setting enable bit `0x800` in `0x022400` the register is
+  read back; a mismatch aborts the fuse read with `-EIO` and no value is
+  returned.
+* sensor setup: after `mdelay(20)` bit 31 of `0x020008` is read back; a
+  mismatch leaves the thermal monitor "not ready" (`-EIO`) instead of reading
+  a sensor that did not enable.
+* `0x02000c` is written with a mask-clear and is **not** read back.
 
-## Source layout
+## 2. Architecture
 
 ```
-nv_fermi_drv.h            shared structures, register defines, prototypes
-core.c                    module init/exit, PCI probe/remove, suspend/resume
-vbios.c                   VBIOS ROM/BIT/DCB parsing
-gpio.c                    DCB GPIO decode, read-only GPIO/VID sensing
-i2c.c                     DCB I2C/CCB decode and bit-banged I2C adapter
-Makefile                  kbuild module definition and host-test target
-dkms.conf                 DKMS package definition (version 1.0.1)
-README.md                 this file
-LICENSE                   GPL-2.0
-tests/
-  test_phase3.c           synthetic-VBIOS host regression suite
-  run_host_tests.sh       build/run script
-  kstub/                  minimal kernel header stubs for the host tests
-docs/
-  PHASE3.md               short note on the Phase 3 scope and limits
+                +-------------------------------+
+   PCI probe -->|  core.c                       |
+                |  probe/remove, PM, dev_groups |
+                +---------------+---------------+
+                                | priv->hw (const struct nv_hw_ops *)
+                                v
+                +-------------------------------+
+                |  nv_hw.c  HAL                 |
+                |  read32/write32/mask32        |
+                |  read_clock, clock_status,    |
+                |  read_voltage, caps,          |
+                |  read_temperature,            |
+                |  thermal_status               |
+                |  set_clock/voltage/fan = NULL |
+                +---+--------+--------+---------+
+                    |        |        |
+        +-----------+        |        +-----------+
+        v                    v                    v
+  +-----------+      +--------------+      +-------------+
+  |  clk.c    |      | volt.c       |      |  therm.c    |
+  |  clock    |      | voltbios.c   |      |  fuse read  |
+  |  monitor  |      | voltage tbl  |      |  sensor     |
+  +-----------+      | + vmap       |      |  fan table  |
+                     +--------------+      +-------------+
+        ^                    ^                    ^
+        |                    |                    |
+        +---------+----------+---------+----------+
+                  |                     |
+           +-------------+        +-------------+
+           | pstate.c    |        |  sysfs.c    |
+           | PERF table  |        |  11 attrs   |
+           +-------------+        +-------------+
+                  ^
+        +---------+----------+
+        | vbios.c  gpio.c    |   (1.0.1: VBIOS image, DCB, GPIO,
+        | i2c.c              |    bit-banged I2C engine)
+        +--------------------+
 ```
 
-The module sources and the header sit flat in the repository root. `nv_fermi_drv.h` holds the shared structures, register defines and prototypes. There is no `src/hw/`, `src/pm/`, `src/display/` or `src/sys/` directory in this tree.
-
-## How the driver works
-
-1. **PCI setup and BAR0** — `pci_enable_device()`, `pci_request_region(0)`, `pci_ioremap_bar(0)`. A BAR0 smaller than `NV_BAR0_MIN_SIZE` (0x138000) is refused with `-ENODEV`.
-2. **Register access** — all access goes through `nv_rd32()` / `nv_wr32()` / `nv_mask32()`. The range check (offset + 4 inside BAR0) runs before the hardware access: an out-of-range access is not performed, is logged, and latches `mmio_fault`. The probe aborts with `-EIO` if any fault happened during probe, and the I2C transfer path refuses to continue (`-EIO`) while the latch is set.
-3. **Chip detection** — `NV_PMC_BOOT_0` is decoded (chipset = bits 20..28, revision = bits 0..7). Anything other than 0xC1 (GF108) ends the probe with `-ENODEV`.
-4. **VBIOS and tables** — the option ROM is read with `pci_map_rom()` (0x55 0xAA signature checked), then the BIT (signature, header, header checksum, tokens), the DCB (fixed pointer at 0x36, signature validated; a signature-verified candidate from BIT `i` is used only as a fallback) and the DCB I2C/CCB, GPIO and I2C-devices tables are decoded.
-5. **GPIO** — table entries decoded, lookup by function id, read-only line sensing via the NV50/G94 GPIO registers (0x00e104, 0x00e108, 0x00e280, 0x00e284); the current voltage ID is reconstructed from the VID0..VID7 lines and reported in the probe log (no voltage is computed or written).
-6. **I2C engine** — bit-bang master on the NV50-style data registers (0x00e138 + drive * 0x18) with start/stop/ACK, clock-stretch timeout and overall transfer timeout; G94 shared pads are switched to I2C mode (0x00e500 + share * 0x50). Buses are registered with the kernel I2C core, one adapter per usable bus.
-7. **Teardown and power states** — adapters removed, I2C engine torn down, BAR0 unmapped, PCI region released, device disabled. On resume the driver sets the device back to D0 and restores the I2C pad state; the adapters are not recreated.
-
-## Current status
-
-The tree is the Phase 3 state of the driver. Phases 1–3 are complete in version 1.0.1:
-
-| Phase | Scope | State |
+| Area | Files | Notes |
 |---|---|---|
-| 1 | Repository and Makefile, PCI id registration, module load/unload logging | Complete |
-| 2 | BAR0 reservation and mapping, bounds-checked register access, `NV_PMC_BOOT_0` chipset gate | Complete |
-| 3 | VBIOS/BIT/DCB parsing; DCB I2C (CCB) decoding; GPIO decoding and read-only sensing; bit-banged I2C/SMBus engine; kernel I2C adapters; host-side tests | Complete (this release) |
+| PCI glue | `core.c` | probe/remove, suspend/resume, `dev_groups` sysfs, `hw_write_enable` module parameter (default 0) |
+| HAL | `nv_hw.c`, `nv_fermi_drv.h` | one operation table for all register/hardware access; read-only GF108 table; `set_clock` / `set_voltage` / `set_fan` are NULL |
+| VBIOS/DCB/GPIO/I2C (1.0.1) | `vbios.c`, `gpio.c`, `i2c.c` | unchanged from 1.0.1 |
+| PERF/P-state parser | `pstate.c` | PERF 0x40 (and 0x25/0x30/0x35), core/memory/other clocks, voltage reference, PCIe link code |
+| Clock monitor | `clk.c` | core/GPC/memory kHz, SPPLL0/1, per-engine PLL/divider status, bounded PLL lock poll |
+| Voltage monitor | `voltbios.c`, `volt.c` | vmap + voltage table parsing, VID/PWM -> uV, capability discovery; no voltage writes |
+| Thermal monitor | `therm.c` | fuse check, sensor setup with readback, temperature, state (ok/warn/critical/error), read-only fan table decode; no fan control |
+| sysfs | `sysfs.c` | 11 read-only (0444) attributes |
 
-Phase 1:
+## 3. Register and VBIOS map
 
-- Repository structure and Makefile for building the module; DKMS packaging (`dkms.conf`, version `1.0.1`).
-- PCI IDs `10de:0de1` and `10de:0f00`.
-- Module load/unload functions with dmesg logging.
+### 3.1 Clock controller (`clk.c`)
 
-Phase 2:
-
-- Device activation via `pci_enable_device()` and BAR0 reservation via `pci_request_region()`.
-- Mapping of BAR0 (registers) via `pci_ioremap_bar()`; `NV_BAR0_MIN_SIZE` gate.
-- Bounds-checked register access helpers; an out-of-range access is refused and latches `mmio_fault`.
-- `NV_PMC_BOOT_0` decode; probe fails with `-ENODEV` when the chipset is not GF108 (0xC1).
-
-Phase 3:
-
-- VBIOS read and option ROM signature validation; BIT parser (signature search, header parsing, checksum check, token lookup); DCB location, header parsing and signature validation.
-- DCB I2C (CCB) decoding: DCB 3.0/4.0 entries (access type `NVIO_BIT`, `NVIO_AUX`, `NV04_BIT`, `NV4E_BIT`, unused; drive index; shared/hybrid pad id; AUX channel), DCB 4.1+ packed entries, the separate I2C devices table, and a look-up by bus index (`nv_fermi_i2c_bus_get()`).
-- GPIO decoding: table located from the DCB header (+0x0a), all three entry formats, bitfield decode (line, function, logical levels, PWM parameter), named function ids in the log, look-up by function id (`nv_fermi_gpio_find()`), read-only sensing, and the VID byte from VID0..VID7 (`nv_fermi_volt_vid_get()`).
-- I2C/SMBus engine: bit-banged master, G94 shared pads, timeouts, `nv_fermi_i2c_xfer()` / `nv_fermi_i2c_read_regs()` kernel API protected by a mutex; one kernel I2C adapter per usable bus (`i2c_add_adapter`), so `i2cdetect`, `i2cget`, `i2cdump` and any other I2C userspace tool work on `/dev/i2c-N`.
-- Host-side regression tests: `tests/test_phase3.c` — 105 checks against a synthetic VBIOS image.
-
-## Testing
-
-Host-side regression tests (no kernel headers and no GPU required):
-
-```bash
-./tests/run_host_tests.sh           # 105 checks, 0 failures
-WERROR=1 ./tests/run_host_tests.sh  # same with -Wall -Wextra -Werror
+```
+0x00e800 / 0x00e820   SPPLL0 / SPPLL1 ctrl (bit0 enable); coef at +4: N=bits 15..8, M=bits 7..0
+0x137000 + idx*0x20   engine PLL idx (0..7): +0 ctrl (bit0 enable, bit2 sync, bit17 lock),
+                      +4 coef (P<<16 | N<<8 | M)
+0x137100              engine clock source select (bit idx: 0 divider, 1 PLL)
+0x137160 + idx*4      divider path source (0 crystal, 2 100 MHz, 3 VCO, bit8 -> SPPLL1)
+0x1371d0 + idx*4      divider path input divider (bit31 enable, bits 0..5 / 8..13 = div-2)
+0x137250 + idx*4      final divider (bits 0..5 divider path, 8..13 PLL path, bit31 enable)
+0x137120 / 0x137140   engine PLL input divider source / control
+0x137300 / 0x137310   memory divider path source / divider
+0x132000 / 0x132004   memory PLL ctrl / coef (reference PLL 0x132020)
+0x1373f0 bit1         memory clock source (0 divider, 1 MPLL)
 ```
 
-The script compiles the real `vbios.c`, `gpio.c` and `i2c.c` against the stub headers in `tests/kstub/` and a synthetic VBIOS image containing BIT, DCB, CCB (0x40 and 0x41) and GPIO (0x40) tables; it also syntax-checks `core.c` against the stubs. Covered: parsing, GPIO sensing, VID reconstruction, I2C bus creation and the MMIO bounds checks.
+An enabled PLL that does not report lock is polled for at most 2 ms
+(`NV_CLK_PLL_LOCK_TIMEOUT_US`) and then flagged `pll_lock_timeout`; the read
+never hangs.  GPC is engine 0 (core) on GF108.
 
-Test status:
+### 3.2 Voltage (`volt.c`, `voltbios.c`, `gpio.c`)
 
-| Check | Result |
+```
+GPIO bank sense        0x00e104 / 0x00e108 / 0x00e280 / 0x00e284 (read only)
+VID lines              DCB GPIO functions 0x04, 0x05, 0x06, 0x1a, 0x73, 0x74, 0x75, 0x76
+PWM divider / duty     0x00e114 + idx*8 / 0x00e118 + idx*8 (read only)
+PWM controllers        0x00e100 (bit 4 idx 0; bit 9 idx 1), 0x00e28c (bit 0 idx 0)
+PWM clock              crystal * 1000 / 20
+speedo fuse            0x1cc (through the fuse window)
+fuse window            0x021000 ctrl (bit0), 0x021100 data, 0x022400 enable (bit 0x800)
+```
+
+VBIOS tables: BIT token `'P'` (v2) -> `+0x00` PERF pointer, `+0x0c` voltage
+table pointer, `+0x20` vmap pointer, `+0x58` fan table pointer.
+PERF 0x40 header: ver, hdr_len, entry_len, sub_len, sub_count, count; entry:
+`+0x00` P-state id, `+0x02` voltage reference, `+0x0b` PCIe link code;
+sub-entry: u16 `(raw & 0x3fff) * 1000` kHz (3 core/GPC, 5 memory).
+Voltage tables 0x12 / 0x20 / 0x30 / 0x40 / 0x50 (GPIO or PWM); vmap 0x10 /
+0x20.  A reference that cannot be resolved is left unresolved (no guessing).
+
+### 3.3 Thermal (`therm.c`)
+
+```
+fuse 0x1a8             must read 1 (sensor fused in)
+0x020008               mask 0x80008000 -> 0x80000000 (sensor setup)
+0x02000c               mask 0x80000003 -> 0
+mdelay(20)             then readback of 0x020008 bit 31
+0x020400               temperature, degrees C (value > 200 rejected with -ERANGE)
+fan table              BIT 'P' v2 + 0x58, version 0x10: type, min/max duty, PWM Hz
+```
+
+## 4. sysfs reference
+
+All attributes live under the PCI device (`/sys/bus/pci/devices/<bdf>/`) and
+are `0444`.  There is no `store()` in the driver, so sysfs cannot write a
+register.  Reads are serialized by `priv->mon_lock`.
+
+| Attribute | Content |
 |---|---|
-| Host-side checks | 105 passed, 0 failed |
-| `WERROR=1` validation | Passed |
-| Real kernel Kbuild compilation | Pending |
-| GF108 hardware validation | Pending |
+| `clocks` | live core/GPC/memory clocks, crystal, SPPLLs, memory clock source, `pll_lock_timeout` |
+| `clock_status` | full clock monitor output: per-engine path/source/PLL enable/lock/divider and the memory clock path |
+| `pstate_table` | decoded PERF table with resolved uV range |
+| `voltage` | current VID lines and the commanded voltage |
+| `voltage_table` | decoded VBIOS voltage table and vmap |
+| `voltage_caps` | voltage capability discovery (read-only view) |
+| `temp_c` | last sensor reading, or `unavailable (<errno>)` |
+| `thermal_status` | sensor state, reading, thresholds, error counters |
+| `fan_table` | decoded VBIOS fan table (reported only) |
+| `hw_fault` | latched critical hardware fault, if any |
+| `hw_write_enable` | hardware write gate (always 0 in 1.0.2) |
 
-The host tests use a synthetic register/VBIOS model. They do not replace a kernel build or validation on a real GF108 card.
-
-## Building
-
-Requires the headers for your currently running kernel to be installed.
-
-```bash
-make
-```
-
-DKMS packaging is included (`dkms.conf`, version `1.0.1`):
-
-```bash
-sudo mkdir -p /usr/src/nv_fermi_drv-1.0.1
-sudo cp -r . /usr/src/nv_fermi_drv-1.0.1/
-sudo dkms add -m nv_fermi_drv -v 1.0.1
-sudo dkms build -m nv_fermi_drv -v 1.0.1
-sudo dkms install -m nv_fermi_drv -v 1.0.1
-```
-
-## Loading the module
-
-```bash
-sudo make load
-```
-
-If the card is already claimed by the stock driver (nouveau), unbind it first:
-
-```bash
-echo 0000:XX:00.0 | sudo tee /sys/bus/pci/drivers/nouveau/unbind
-echo 0000:XX:00.0 | sudo tee /sys/bus/pci/drivers/nv_fermi_drv/bind
-```
-
-Find the device's bus address with `lspci -nn | grep 10de`.
-
-## Module parameters
-
-Read-only (`0444`); set them at load time only.
-
-| Parameter | Default | Meaning |
-|---|---:|---|
-| `i2c_enable` | 1 | Enable the I2C engine and register the I2C adapters. |
-| `i2c_probe` | 0 | Read EDID at 0x50 on every bus at load time (no address scan is ever done). |
-| `dump_tables` | 0 | Print hex dumps of the decoded BIT/DCB/CCB/GPIO tables at load time. |
-
-Supported PCI ids: `10de:0de1` (GeForce GT 430) and `10de:0f00` (GeForce GT 630, GF108 variant).
-
-## Working with the I2C buses
-
-After the module is loaded, each decoded CCB I2C bus appears as a normal I2C adapter:
-
-```bash
-ls /sys/bus/i2c/devices/          # i2c-0, i2c-1, ... created by nv_fermi_drv
-i2cdetect -l                      # nv_fermi_i2c_0, nv_fermi_i2c_1, ...
-i2cdetect -y 0                    # scan the first bus
-i2cdump -y 0 0x50                 # read the EDID of a connected monitor (DDC)
-```
-
-## Viewing logs
-
-```bash
-sudo make log
-```
-
-or directly:
-
-```bash
-dmesg | grep nv_fermi_drv
-```
-
-Sample of what the driver logs on probe:
+Example outputs (from the host tests, synthetic board):
 
 ```
-nv_fermi_drv: loading module 1.0.1 (Fermi/GF108, Phase 3: VBIOS, DCB, ...)
-nv_fermi_drv: BAR0 (MMIO) mapped, size=16777216 bytes
-nv_fermi_drv: NV_PMC_BOOT_0 = 0x........ (raw chip id)
-nv_fermi_drv: chipset=0xc1 revision=0x..
-nv_fermi_drv: VBIOS read, size=... bytes, signature valid
-nv_fermi_drv: DCB at offset 0x....: version=0x40 header_len=22 entry_count=.. entry_len=..
-nv_fermi_drv: DCB i2c_table_off=0x.... (confirmed)
-nv_fermi_drv: DCB gpio_table_off=0x.... (confirmed by NVIDIA DCB 4.0 spec)
-nv_fermi_drv: GPIO table at 0x....: version=0x40 header_len=4 entry_count=.. entry_len=4
-nv_fermi_drv: GPIO[0]: line=.. func=0x09 (fan) log=[..,..] param=..
-nv_fermi_drv: GPIO table decoded, .. entries stored
-nv_fermi_drv: CCB table at 0x....: version=0x40 header_len=4 entry_count=.. entry_len=4
-nv_fermi_drv: CCB[1]: NVIO_BIT drive=.. (reg 0x....) share=none
-nv_fermi_drv: I2C bus nv_fermi_i2c_0: CCB[1] drive=.. reg=0x.... share=none
-nv_fermi_drv: nv_fermi_i2c_0: registered as i2c adapter 'nv_fermi_i2c_0'
-nv_fermi_drv: I2C engine ready, N bus(es)
-nv_fermi_drv: current voltage id (VID GPIO) = ..
+$ cat clocks
+core_khz: 27000
+gpc_khz: 27000
+mem_khz: 100000
+crystal_khz: 27000
+sppll0_khz: 0 enabled: 0
+sppll1_khz: 0 enabled: 0
+mem_pll_selected: 0
+mpll_khz: 0 enabled: 0 locked: 0
+mem_source: 100mhz (2) divider: 2
+pll_lock_timeout: 0
+
+$ cat pstate_table
+pstate core_khz mem_khz vid ref uv_lo uv_hi uv pcie fan_mode
+0 810000 900000 1 vmap 800000 840000 800000 0x00 -
+1 700000 900000 0 vmap 950000 990000 950000 0x01 -
+2 405000 405000 0 vmap 950000 990000 950000 0x02 -
+
+$ cat voltage
+type: gpio
+vidmask: 0x0f
+vid: 12
+uv: 950000
+source: VBIOS voltage table (commanded value, not a measurement)
+writable: no
+
+$ cat thermal_status
+state: ok
+fused: 1
+ready: 1
+valid: 1
+temp_c: 55
+last_raw: 55
+last_error: 0
+reads: 1
+errors: 0
+warn_c: 80
+max_c: 95
+fan_control: not implemented (monitor only)
+
+$ cat fan_table
+present: 1
+version: 0x10
+type: 1
+min_duty: 30
+max_duty: 100
+pwm_freq_hz: 25000
+fan_control: not implemented (read-only)
+
+$ cat hw_fault
+hw_fault: none
+writes_blocked: 0
 ```
 
-## Unloading the module
+`uv` is the *commanded* voltage derived from the VID pins (or the PWM duty)
+and the VBIOS table - not a hardware measurement.  `state` is `ok`, `warn`,
+`critical` or `error`; `warn_c` / `max_c` are monitor thresholds, not
+hardware limits.  `clock_status` has the same values as `clocks` plus one
+`eng <idx> <khz> <path> <source> <pll> <en> <lock> <div> <dsrc> <ddiv> <mdiv>`
+line per engine.
 
-```bash
-sudo make unload
+## 5. Module parameters
+
+```
+hw_write_enable=0     (0444) write gate for state-changing operations,
+                             default closed.  1.0.2 has no write path behind
+                             it: even with 1 the calls return -EOPNOTSUPP.
+                             Does NOT gate the read-support writes in 1.1.
+therm_sensor_enable=1 (0444) allow the thermal sensor setup writes
+                             (0x020008/0x02000c).  0 skips them; the fuse
+                             window read of 0x1a8 still happens.
+therm_warn_c=80       (0444) monitor threshold for thermal_status "warn"
+therm_max_c=95        (0444) monitor threshold for thermal_status "critical"
+i2c_enable=1          (0444) bit-banged I2C engine (1.0.1)
+i2c_probe=0           (0444) read EDID at 0x50 on every bus at probe (1.0.1)
+dump_tables=0         (0444) print raw BIT/DCB/CCB/GPIO tables at probe (1.0.1)
 ```
 
-## Warning
+All parameters are read-only at runtime (0444); they are boot defaults.
 
-This tree works with undocumented NVIDIA hardware via direct MMIO and VBIOS access. It only **reads** registers and VBIOS tables; the only writes are the I2C pad multiplexer and the I2C bit-bang data register needed to drive a bus. Unbinding nouveau and binding this driver removes the display driver from the GPU, so the display stops working while it is bound. Use with care.
+## 6. Error codes and behaviour
 
-## Version history
+| Code | Meaning |
+|---|---|
+| `-EPERM` | write gate closed (`hw_write_enable=0`) |
+| `-EOPNOTSUPP` | no write path in 1.0.2, missing HAL callback, table not present, PWM query on a GPIO board |
+| `-EHWPOISON` | `hw_fault` latched - all state-changing calls refused until module reload |
+| `-EIO` | MMIO fault (out-of-range access) or readback mismatch |
+| `-ENODATA` | thermal sensor not ready / not fused in, no VID mask |
+| `-ERANGE` | implausible temperature (> 200 C) |
+| `-ETIMEDOUT` | enabled PLL did not report lock inside the 2 ms poll |
+| `-ENODEV` | not a GF108, fuse read failed, sensor registers outside BAR0 |
+| `-ENOENT` | VBIOS table or BIT token missing |
 
-The project has had two releases so far: **1.0** and **1.0.1**.
+A missing table, sensor or fuse is never fatal to probe: the affected
+monitor reports "unavailable" and the rest keeps working.  An MMIO fault
+(out-of-range access) is different - it latches `mmio_fault` + `hw_fault`
+and probe aborts with `-EIO`.
 
-### 1.0.1 — current release
+## 7. Probe, suspend, resume
 
-Completes the Phase 3 I2C/GPIO implementation on top of 1.0. New in this release:
+Probe (`core.c`):
 
-- **DCB I2C/CCB decoding** — full decode of DCB 3.0/4.0 entries (access type `NVIO_BIT`, `NVIO_AUX`, `NV04_BIT`, `NV4E_BIT`, unused; drive index; shared/hybrid pad; AUX channel) and of DCB 4.1+ packed entries; the separate "I2C devices" table; bus objects with lookup by index (`nv_fermi_i2c_bus_get()`).
-- **DCB GPIO** — table parse and decode of all three entry formats (version < 0x40, 0x40, 0x41) with line, function, logical levels and PWM parameter, named function ids in the log, lookup by function id, read-only line sensing via the NV50/G94 GPIO registers, and the VID byte from VID0..VID7 (`nv_fermi_volt_vid_get()`, log only — no voltage is written).
-- **I2C/SMBus engine** — bit-banged master on the NV50-style data registers (0x00e138 + drive * 0x18): start/stop/ACK, clock-stretch and overall transfer timeouts, G94 shared pads switched to I2C mode (0x00e500 + share * 0x50), mutex-protected `nv_fermi_i2c_xfer()` / `nv_fermi_i2c_read_regs()` kernel API.
-- **Kernel I2C adapters** — one `i2c_adapter` per usable bus; userspace sees `/dev/i2c-N` and `i2cdetect` / `i2cget` / `i2cdump` work normally.
-- **MMIO safety** — `NV_BAR0_MIN_SIZE` (0x138000) gate, bounds-checked `nv_rd32`/`nv_wr32`/`nv_mask32`, latched `mmio_fault`, probe abort (`-EIO`) on a probe-time fault, and I2C transfers refusing to run while the latch is set.
-- **Stricter detection** — a non-GF108 chipset is now refused with `-ENODEV` (in 1.0 it was only a warning and the probe continued); the BAR0 size gate is new; the BIT header checksum is now fatal; a DCB candidate from BIT `i` is accepted only after the DCB signature validates.
-- **Device coverage** — `10de:0f00` (GeForce GT 630, GF108 variant) is matched in addition to `10de:0de1`.
-- **Module parameters** — `i2c_enable` (default 1), `i2c_probe` (default 0, EDID header at 0x50 only, no address scan), `dump_tables` (default 0, table hex dumps in the log).
-- **Power-state hooks** — simple suspend/resume: adapters stay registered, the device is returned to D0 on resume and the I2C pad state is restored.
-- **Packaging and tests** — `dkms.conf` (version 1.0.1); host-side regression suite `tests/test_phase3.c` with kernel-header stubs in `tests/kstub/` and `tests/run_host_tests.sh`: 105 checks, 0 failures, `WERROR=1` clean; `docs/PHASE3.md` scope note.
-- **Version string** — module version `1.0.1` (`NV_FERMI_VERSION`).
+1. allocate `priv`, `mutex_init(i2c_lock, mon_lock)`, install the GF108 HAL
+   table (`nv_fermi_hw_init`), copy `hw_write_enable`;
+2. `pci_enable_device`, request BAR0, `pci_ioremap_bar`, require BAR0 >=
+   `0x138000`;
+3. read `NV_PMC_BOOT_0`, require chipset `0xC1` (GF108);
+4. read the VBIOS, parse DCB, parse GPIO;
+5. initialise the bit-banged I2C engine;
+6. parse PERF, log clocks, voltage init, thermal init, fan table decode;
+7. abort with `-EIO` if any MMIO access went out of bounds.
 
-Still excluded from 1.0.1: HAL, power management / reclocking, display. Kernel Kbuild compilation and GF108 hardware validation are pending.
+Suspend: save PCI state, D3hot.  Resume: D0, restore state, re-validate
+`NV_PMC_BOOT_0` (0xffffffff or non-GF108 latches `resume_boot0`), restore
+the I2C pad/latch, re-init the thermal sensor, re-read voltage and clocks.
 
-### 1.0 — previous release (initial baseline)
+## 8. Safety rules
 
-First public baseline of the project; it already had the shape of the driver but Phase 3 was incomplete:
+* Every MMIO access is bounds-checked against BAR0; an out-of-range access
+  latches `mmio_fault` + `hw_fault` and returns no data.
+* PLL lock polling is bounded (2 ms); a PLL that does not lock is reported,
+  never waited on.
+* Hardware readback after the fuse-window enable and the sensor setup
+  (`0x02000c` is not read back).
+* A latched `hw_fault` closes the write gate permanently (`-EHWPOISON`) until
+  the module is reloaded.
+* State-changing writes (clock/voltage/fan) are disabled by default and do
+  not exist in this release.  The write gate does not apply to the
+  read-support writes in section 1.1 - they are part of the read path.
+* Resume re-validates `NV_PMC_BOOT_0`, then re-initialises the sensor and
+  re-reads clocks/voltage.
 
-- **PCI and core** — PCI id `10de:0de1` only; `pci_enable_device()`, `pci_request_regions()`, `pci_set_master()`; BAR0 (registers) and BAR1 (VRAM) mapped (a BAR1 failure was only a warning); no BAR0 minimum-size check; no register bounds checks (`nv_rd32`/`nv_wr32` were plain `ioread32`/`iowrite32` wrappers); no suspend/resume hooks.
-- **Chip detection** — `NV_PMC_BOOT_0` read and decoded, but a chipset other than GF108 (0xC1) was only a warning and the probe continued.
-- **VBIOS/BIT/DCB** — VBIOS read with `pci_map_rom()` and 0x55 0xAA check; BIT signature, header and token list, token lookup; header checksum mismatch only warned; DCB located from BIT `i` first with a plausibility heuristic and the legacy 0x36 pointer as fallback; DCB header dumps, DCB signature check, and the I2C/CCB, GPIO and I2C-devices table offsets with raw hex dumps.
-- **I2C tables** — CCB table header and 4-byte entries decoded in the DCB 4.0 layout (access method = low nibble of byte 3; port/speed in byte 0; hybrid flag in byte 1) and logged one line per entry; I2C devices table logged (type and address). No bus objects, no transfers.
-- **GPIO** — the table was located, bounds-checked and hex-dumped, but the entries were not decoded; no GPIO sensing and no VID reconstruction.
-- **I2C engine** — not implemented: `nv_fermi_i2c_init()` ended with "I2C bit-bang engine not yet implemented"; no kernel I2C adapters, no module parameters.
-- **No tests, no DKMS, no docs** — plain Makefile (`all`, `clean`, `load`, `unload`, `install`, `log`, `help`); module version `0.3-alpha`; `MODULE_DESCRIPTION` still described a "DRM/KMS skeleton driver".
+## 9. What changed vs 1.0.1
 
-### 1.0 → 1.0.1 at a glance
+* new: HAL (`nv_hw.c`) with one operation table for all register access;
+* new: PERF/P-state parser (`pstate.c`), clock monitor (`clk.c`), voltage
+  monitor (`voltbios.c` + `volt.c`), thermal monitor (`therm.c`);
+* new: 11 read-only sysfs attributes (`sysfs.c`) attached through
+  `driver.dev_groups`;
+* new module parameters: `hw_write_enable`, `therm_sensor_enable`,
+  `therm_warn_c`, `therm_max_c`;
+* new safety rules: BAR0 bounds check, bounded PLL poll, readback, latched
+  `hw_fault`, write gate, `NV_PMC_BOOT_0` re-validation on resume;
+* unchanged from 1.0.1: `vbios.c`, `gpio.c`, `i2c.c`, the PCI ids and the
+  VBIOS/DCB/GPIO/I2C decoding behaviour.
 
-| Area | 1.0 | 1.0.1 |
-|---|---|---|
-| PCI device ids | `10de:0de1` | `10de:0de1`, `10de:0f00` |
-| BAR0 | mapped, no size gate | mapped, `NV_BAR0_MIN_SIZE` (0x138000) gate |
-| BAR1 (VRAM) | mapped (optional, warning on failure) | not mapped |
-| Register access | plain `ioread32`/`iowrite32` macros | bounds-checked `nv_rd32`/`nv_wr32`/`nv_mask32`, latched `mmio_fault`, probe abort on fault |
-| Chipset check | warning only | non-GF108 refused with `-ENODEV` |
-| BIT checksum | warning only | mismatch is fatal (`-EINVAL`) |
-| DCB location | BIT `i` candidate first, legacy 0x36 fallback | 0x36 first, signature-validated BIT `i` candidate as fallback |
-| CCB decoding | 4-byte entries, DCB 4.0 layout, log only | DCB 3.0/4.0 and 4.1+ entries, bus objects, lookup by index |
-| I2C devices table | log only | decoded and kept with the bus table |
-| GPIO table | located and hex-dumped only | three entry formats decoded, function names, lookup by function id |
-| GPIO sensing / VID | none | read-only line sensing (NV50/G94 registers), VID byte from VID0..VID7 (log) |
-| I2C engine | stub ("not yet implemented") | bit-bang master, timeouts, shared-pad mux, kernel API |
-| I2C adapters | none | one kernel `i2c_adapter` per usable bus (`/dev/i2c-N`) |
-| Module parameters | none | `i2c_enable`, `i2c_probe`, `dump_tables` |
-| Suspend/resume | none | D0 on resume, I2C pad state restored |
-| Tests | none | `tests/test_phase3.c`: 105 host checks, `WERROR=1` clean |
-| Packaging | plain Makefile | Makefile + `dkms.conf` (1.0.1) + `docs/PHASE3.md` |
-| Module version | `0.3-alpha` | `1.0.1` |
-| HAL / power management / display | absent | absent (excluded by design) |
+## 10. Verification status
+
+* **Host tests**: `WERROR=1 sh tests/run_host_tests.sh` passes - Phase 3
+  (VBIOS/DCB/GPIO/I2C, 105 checks) and Phase 4 (HAL, PERF, clock/voltage/
+  thermal monitors, sysfs, write gate, readback, bounds check, 271 checks).
+  They run against synthetic register windows and synthetic VBIOS images
+  with stub kernel headers.
+* **Kernel module build**: `make` was not run in the environment where this
+  tree was prepared (no kernel headers there); build it on the target system.
+* **Real hardware**: not tested on a real GF108 card.  Register offsets,
+  PLL/divider formulas, fuse addresses, sensor registers and VBIOS table
+  layouts come from the Nouveau GF108 code paths and the VBIOS structure
+  definitions; they have only been exercised against synthetic data.  Treat
+  values reported on real hardware as unverified until compared with a
+  known-good source (Nouveau / nvidia-settings / VBIOS dump).
+
+## 11. Build, install, test
+
+```
+make                                  # kernel module (needs kernel headers)
+sudo make load                       # insmod
+sudo make unload                     # rmmod
+sudo make install                    # modules_install + copy + depmod
+make test                            # host tests (no kernel headers, no GPU)
+WERROR=1 sh tests/run_host_tests.sh  # CI: warnings are errors
+```
+
+DKMS: `dkms.conf` is provided (`PACKAGE_VERSION="1.0.2"`).
+`tests/check_docs.sh` (run at the end of the host test script) verifies that
+this README lists every sysfs attribute and every module parameter the
+driver exposes.
+
+## 12. Limitations
+
+* No clock, voltage, fan or P-state control - monitor only.
+* Fan control is not implemented; the fan table is decoded and reported only.
+* Voltage is the commanded value from the VBIOS table, not a measurement.
+* `therm_warn_c` / `therm_max_c` are monitor thresholds, not hardware limits.
+* The thermal monitor is unavailable when fuse `0x1a8` is not 1 or when
+  `therm_sensor_enable=0`.
+* A latched `hw_fault` requires a module reload.
+
+## Documentation
+
+* `docs/PHASE4.md` - what 1.0.2 adds, register map and limits.
 
 ## License
 
-GPL-2.0
+GPL-2.0 (`LICENSE`).
