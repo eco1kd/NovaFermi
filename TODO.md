@@ -20,25 +20,20 @@ Current version: **1.0.2** (`main`, Phase 4a — read-only monitor layer for NVI
 - [x] 11 read-only (`0444`) sysfs telemetry attributes (`sysfs.c`).
 - [x] Phase 4 host tests passing with `WERROR=1` (`tests/test_phase4.c`).
 
-## Current / Next — Hardware Validation (Physical GT 430)
+### Phase 4a Hardware Validation (Physical GT 430) — Completed
+- [x] Built and loaded `v1.0.2` (`build/nv_fermi_drv.ko`) on physical GF108 GT 430 (`10de:0de1`, `0000:05:00.0`, Linux 7.3.11) in monitor-only mode (`hw_write_enable=0`, no `nouveau`).
+- [x] Verified full `60928`-byte VBIOS read via `NV_PROM` (`0x300000`), fuses (`0x1a8=1`, speedo `0x5e8`), 8 I2C buses (`i2c-1..8`), and sparse `0x30` GPIO VID voltage monitoring.
+- [x] Cross-checked all 11 sysfs attributes 1-to-1 against `nouveau` / `lm_sensors` (`temp_c=37`, `core_khz=405000`, `gpc_khz=810000`, `mem_khz=324000`, `voltage` VID 1 -> `900000 uV`, `P3`/`P7`/`P15`, PWM fan `35..100%` @ `2500 Hz`, `hw_fault=none`).
+- [x] Documented real hardware bench and outputs in `docs/HARDWARE_GT430.md` and added `tests/test_gt430_vbios.c`.
 
-- [ ] Build and load `v1.0.2` (`nv_fermi_drv.ko`) on a physical GF108 (GT 430) in monitor-only mode (`hw_write_enable=0`).
-- [ ] Capture full `dmesg` logs (probe, suspend, resume) and raw VBIOS/table dumps (`dump_tables=1`).
-- [ ] Cross-check all 11 sysfs attributes against reference tools (Nouveau / `sensors` / VBIOS):
-  - `clocks`, `clock_status`, `pstate_table`
-  - `voltage`, `voltage_table`, `voltage_caps`
-  - `temp_c`, `thermal_status`, `fan_table`
-  - `hw_fault`, `hw_write_enable`
-- [ ] Verify edge-case module parameters on hardware (`therm_sensor_enable=0`, `i2c_probe=1`).
+## Current / Next — Phase 4b (Controlled Power & Clock Management, `hw_write_enable=1`)
 
-## Planned
-
-### Phase 4b — Controlled Power & Clock Management (`hw_write_enable=1`)
+- [ ] Parse BIT `'C'` PLL limits table and BIT `'M'` RAMCFG/DDR3 timing table from GT 430 VBIOS.
 - [ ] Implement safe core/GPC clock switching via `nv_hw_ops.set_clock` with bounded PLL lock wait, readback verification, and rollback.
-- [ ] Implement safe voltage switching (GPIO VID / PWM) via `nv_hw_ops.set_voltage` strictly within VBIOS-verified uV bounds.
+- [ ] Implement safe voltage switching (GPIO VID / PWM) via `nv_hw_ops.set_voltage` strictly within VBIOS-verified uV bounds (`880..1080 mV` on GT 430).
 - [ ] Implement safe two-step DDR3 memory clock switching after RAM/timing compatibility verification.
-- [ ] Implement thermal-aware fan control (`nv_hw_ops.set_fan`) backed by the decoded VBIOS fan table.
+- [ ] Implement thermal-aware fan PWM control (`nv_hw_ops.set_fan`, GPIO line 16 / `0x00e28c`) backed by the decoded VBIOS fan table.
 
-### Phase 5 — Governor & Display
+## Planned — Phase 5 (Governor & Display)
 - [ ] Dynamic P-state / thermal governor (load & temperature-driven transitions with thermal throttling).
 - [ ] Basic DRM/KMS bring-up (modesetting foundation for GF108).

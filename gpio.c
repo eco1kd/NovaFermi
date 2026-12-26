@@ -145,7 +145,8 @@ int nv_fermi_parse_gpio(struct nv_fermi_priv *priv) {
     return -EINVAL;
   }
 
-  if (header_len < 3 || entry_len < 2 || entry_count < 0 || entry_count > 128) {
+  if (header_len < 3 || entry_len < (ver >= 0x40 ? 4 : 2) ||
+      entry_count < 0 || entry_count > 128) {
     pr_warn(DRV_NAME ": GPIO table header looks corrupted (hdr=%d cnt=%d len=%d)\n",
             header_len, entry_count, entry_len);
     return -EINVAL;

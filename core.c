@@ -147,6 +147,7 @@ static int nv_fermi_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	ret = nv_fermi_read_vbios(priv);
 	if (ret) {
 		pr_warn(DRV_NAME ": VBIOS read failed (code %d) -- BIT/DCB/PERF parsing skipped\n", ret);
+		ret = 0;
 	} else {
 		if (nv_fermi_parse_dcb(priv, &priv->dcb) == 0) {
 			priv->dcb_valid = true;
@@ -159,13 +160,15 @@ static int nv_fermi_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	(void)nv_fermi_i2c_init(priv);
 
 	/* Phase 4 (1.0.2): read-only monitor layer.  Each step is independent:
-	 * a missing table or sensor is reported and the rest keeps working. */
+	 * a missing table or sensor is reported and the rest keeps working.
+	 * Thermal sensor is initialized before voltage so vmap mode 1 entries
+	 * (temperature-dependent) can read the sensor during probe. */
 	(void)nv_fermi_parse_perf(priv);
 	nv_fermi_log_clocks(priv);
-	if (nv_fermi_volt_init(priv))
-		pr_info(DRV_NAME ": voltage monitor unavailable; reported as such\n");
 	if (nv_fermi_therm_init(priv))
 		pr_info(DRV_NAME ": thermal monitor unavailable; reported as such\n");
+	if (nv_fermi_volt_init(priv))
+		pr_info(DRV_NAME ": voltage monitor unavailable; reported as such\n");
 	(void)nv_fermi_parse_fan_table(priv);
 
 	if (priv->mmio_fault) {
@@ -179,9 +182,21 @@ static int nv_fermi_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		pci_set_drvdata(pdev, NULL);
 		return ret;
 	}
+
+	ret = devm_device_add_group(&pdev->dev, &nv_fermi_attr_group);
+	if (ret) {
+		pr_err(DRV_NAME ": failed to register sysfs attributes (%d)\n", ret);
+		nv_fermi_release(priv);
+		pci_set_drvdata(pdev, NULL);
+		return ret;
+	}
 	return 0;
 
 err_release:
+	if (priv->bar0) {
+		iounmap(priv->bar0);
+		priv->bar0 = NULL;
+	}
 	pci_release_region(pdev, 0);
 err_disable:
 	pci_disable_device(pdev);
@@ -253,8 +268,7 @@ static struct pci_driver nv_fermi_pci_driver = {
 	.probe    = nv_fermi_probe,
 	.remove   = nv_fermi_remove,
 	.driver = {
-		.pm        = &nv_fermi_pm_ops,
-		.dev_groups = nv_fermi_attr_groups,
+		.pm = &nv_fermi_pm_ops,
 	},
 };
 

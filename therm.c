@@ -32,11 +32,14 @@
  *     error, both visible in thermal_status.
  */
 #include <linux/delay.h>
-#include <linux/irqflags.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/spinlock.h>
 
 #include "nv_fermi_drv.h"
+
+/* Serialize fuse window open/read/restore across CPUs and interrupts. */
+static DEFINE_SPINLOCK(nv_fermi_fuse_lock);
 
 /* Read-support write gate: 1 = allow the one-time sensor setup
  * (0x20008/0x2000c).  It does not change clocks, voltages or fan state, and
@@ -101,14 +104,14 @@ int nv_fermi_fuse_read(struct nv_fermi_priv *priv, u32 addr, u32 *out) {
       !nv_bar0_range_ok(priv, NV_FUSE_DATA + addr))
     return -ENODEV;
 
-  local_irq_save(flags);
+  spin_lock_irqsave(&nv_fermi_fuse_lock, flags);
   en = nv_rd32(priv, NV_FUSE_ENABLE);
   nv_wr32(priv, NV_FUSE_ENABLE, en | NV_FUSE_ENABLE_BIT);
   ret = nv_hal_readback(priv, NV_FUSE_ENABLE, NV_FUSE_ENABLE_BIT,
                         NV_FUSE_ENABLE_BIT, NULL);
   if (ret) {
     nv_wr32(priv, NV_FUSE_ENABLE, en);
-    local_irq_restore(flags);
+    spin_unlock_irqrestore(&nv_fermi_fuse_lock, flags);
     return -EIO;
   }
   ctl = nv_rd32(priv, NV_FUSE_CTRL);
@@ -116,7 +119,7 @@ int nv_fermi_fuse_read(struct nv_fermi_priv *priv, u32 addr, u32 *out) {
   val = nv_rd32(priv, NV_FUSE_DATA + addr);
   nv_wr32(priv, NV_FUSE_CTRL, ctl);
   nv_wr32(priv, NV_FUSE_ENABLE, en);
-  local_irq_restore(flags);
+  spin_unlock_irqrestore(&nv_fermi_fuse_lock, flags);
 
   if (priv->mmio_fault)
     return -EIO;
@@ -159,10 +162,79 @@ static bool nv_therm_bios_ok(struct nv_fermi_priv *priv, u64 off, u64 len) {
   return off <= (u64)priv->vbios_len && len <= (u64)priv->vbios_len - off;
 }
 
-/* Decode the VBIOS fan table (BIT 'P' v2 + 0x58, version 0x10).  Read-only:
- * the table says whether the board has a toggle or PWM fan, its duty range
- * and the PWM frequency.  1.0.2 reports these values and never drives the
- * fan. */
+/* Fallback for Fermi VBIOSes (e.g. GF108/GT 430) where BIT 'P' v2 has no
+ * +0x58 fan table: decode PWM duty range (op 0x22) and PWM frequency (op 0x26)
+ * from the thermal table at BIT 'P' v2 + 0x10, and detect PWM vs toggle from
+ * DCB GPIO NV_GPIO_FAN (param == 1 -> hardware PWM). */
+static int nv_fermi_parse_therm_fan_fallback(struct nv_fermi_priv *priv,
+                                             const struct nv_bit_token *bit_p) {
+  struct nv_fan_table *f = &priv->fan_table;
+  const struct nv_gpio_entry *fan_gpio;
+  u32 therm_off;
+  u8 ver, hdr, elen, cnt;
+  int i;
+  bool got_duty = false, got_freq = false;
+
+  if (bit_p->version != 2 || bit_p->length < 0x14)
+    return -ENOENT;
+  if (!nv_therm_bios_ok(priv, (u64)bit_p->offset + 0x10, 4))
+    return -EINVAL;
+  therm_off = nv_bios_u32(priv, (size_t)bit_p->offset + 0x10);
+  if (!therm_off || !nv_therm_bios_ok(priv, therm_off, 4))
+    return -ENOENT;
+
+  ver = nv_bios_u8(priv, therm_off);
+  hdr = nv_bios_u8(priv, therm_off + 1);
+  elen = nv_bios_u8(priv, therm_off + 2);
+  cnt = nv_bios_u8(priv, therm_off + 3);
+  if (hdr < 4 || elen < 3 || !cnt)
+    return -EINVAL;
+  if (!nv_therm_bios_ok(priv, (u64)therm_off + hdr, (u64)cnt * elen))
+    return -EINVAL;
+
+  for (i = 0; i < cnt; i++) {
+    size_t e = (size_t)therm_off + hdr + (size_t)i * elen;
+    u8 op = nv_bios_u8(priv, e);
+
+    if (op == 0xff)
+      break;
+    if (op == 0x22) {
+      f->min_duty = nv_bios_u8(priv, e + 1);
+      f->max_duty = nv_bios_u8(priv, e + 2);
+      got_duty = true;
+    } else if (op == 0x26) {
+      f->pwm_freq_hz = nv_bios_u16(priv, e + 1);
+      got_freq = true;
+    }
+  }
+
+  fan_gpio = nv_fermi_gpio_find(priv, NV_GPIO_FAN);
+  if (!got_duty && !got_freq && !fan_gpio)
+    return -ENOENT;
+
+  if (got_duty &&
+      (f->min_duty > 100 || f->max_duty > 100 || f->min_duty > f->max_duty))
+    return -EINVAL;
+  if (!got_duty) {
+    f->min_duty = 0;
+    f->max_duty = 100;
+  }
+  if (!f->pwm_freq_hz)
+    f->pwm_freq_hz = 25000;
+
+  f->version = ver;
+  f->type = (fan_gpio && fan_gpio->param) || got_freq ? 1 : 0;
+  f->present = true;
+  pr_info(DRV_NAME ": fan: thermal-table fallback ver=0x%02x type=%u "
+                   "duty=%u..%u%% freq=%u Hz (read-only, fan control not "
+                   "implemented)\n",
+          f->version, f->type, f->min_duty, f->max_duty, f->pwm_freq_hz);
+  return 0;
+}
+
+/* Decode the VBIOS fan table (BIT 'P' v2 + 0x58, version 0x10), falling back
+ * to the Fermi thermal table (BIT 'P' v2 + 0x10) + DCB GPIO NV_GPIO_FAN.
+ * Read-only: 1.0.2 reports these values and never drives the fan. */
 int nv_fermi_parse_fan_table(struct nv_fermi_priv *priv) {
   struct nv_bit_token bit_p;
   struct nv_fan_table *f = &priv->fan_table;
@@ -172,12 +244,16 @@ int nv_fermi_parse_fan_table(struct nv_fermi_priv *priv) {
   memset(f, 0, sizeof(*f));
   if (nv_fermi_bit_find(priv, 'P', &bit_p))
     return -ENOENT;
-  if (bit_p.version != 2 || bit_p.length < 0x5c)
+  if (bit_p.version != 2)
     return -ENOENT;
+  if (bit_p.length < 0x5c)
+    return nv_fermi_parse_therm_fan_fallback(priv, &bit_p);
   if (!nv_therm_bios_ok(priv, (u64)bit_p.offset + 0x58, 4))
     return -EINVAL;
   fan_off = nv_bios_u32(priv, (size_t)bit_p.offset + 0x58);
-  if (!fan_off || !nv_therm_bios_ok(priv, fan_off, 4))
+  if (!fan_off)
+    return nv_fermi_parse_therm_fan_fallback(priv, &bit_p);
+  if (!nv_therm_bios_ok(priv, fan_off, 4))
     return -ENOENT;
   ver = nv_bios_u8(priv, fan_off);
   if (ver != 0x10) {
@@ -257,7 +333,7 @@ int nv_fermi_therm_init(struct nv_fermi_priv *priv) {
 
   nv_mask32(priv, NV_THERM_SETUP_A, 0x80008000u, NV_THERM_SETUP_A_ON);
   nv_mask32(priv, NV_THERM_SETUP_B, NV_THERM_SETUP_B_MASK, 0x00000000u);
-  mdelay(20);
+  msleep(20);
   if (priv->mmio_fault) {
     priv->therm_last_error = -EIO;
     return -EIO;

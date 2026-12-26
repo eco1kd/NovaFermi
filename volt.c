@@ -162,6 +162,33 @@ int nv_fermi_volt_init(struct nv_fermi_priv *priv) {
                       caps.gpio_understood) ||
                      priv->volt_is_pwm;
 
+  /* Allow read-only voltage monitoring on sparse 0x30 GPIO tables
+   * (vid_complete == false) when every VID line in vid_mask has a DCB GPIO
+   * entry and the currently sensed VID exists in the VBIOS table. */
+  if (!priv->volt_ready && priv->volt_table.present &&
+      priv->volt_table.type == NV_VOLT_TYPE_GPIO &&
+      priv->volt_table.version == 0x30 && priv->vid_mask) {
+    bool all_lines = true;
+
+    for (i = 0; i < 8; i++) {
+      if ((priv->vid_mask & (1u << i)) &&
+          !nv_fermi_gpio_find(priv, nv_vid_funcs[i])) {
+        all_lines = false;
+        break;
+      }
+    }
+    if (all_lines) {
+      int cur_vid;
+      u32 cur_uv = 0;
+
+      priv->volt_ready = true;
+      cur_vid = nv_fermi_volt_get(priv);
+      if (cur_vid < 0 ||
+          nv_fermi_volt_table_lookup_uv(priv, (u8)cur_vid, &cur_uv) != 0)
+        priv->volt_ready = false;
+    }
+  }
+
   pr_info(DRV_NAME ": voltage: GPIO mapping %s, PWM config %s, "
                    "P-state voltages %s (monitor only, no voltage writes)\n",
           caps.gpio_understood ? "understood" : "unavailable",

@@ -40,4 +40,5 @@ static inline ssize_t sysfs_emit_at(char *buf, int offset, const char *fmt, ...)
 }
 static inline int sysfs_create_group(struct kobject *k, const struct attribute_group *g) { (void)k; (void)g; return 0; }
 static inline void sysfs_remove_group(struct kobject *k, const struct attribute_group *g) { (void)k; (void)g; }
+static inline int devm_device_add_group(struct device *dev, const struct attribute_group *grp) { (void)dev; (void)grp; return 0; }
 #endif

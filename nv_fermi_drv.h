@@ -48,6 +48,15 @@
  * (0x00e100..0x00e128, 0x00e28c) live far below this. */
 #define NV_BAR0_MIN_SIZE 0x138000u
 
+/* VBIOS source windows inside BAR0 and legacy physical shadow */
+#define NV_PBUS_BAR0_WINDOW 0x001700u
+#define NV_PFB_CSTATUS 0x10020cu
+#define NV_PROM_VBIOS_OFFSET 0x300000u
+#define NV_PROM_VBIOS_MAX_SIZE (256u * 1024u)
+#define NV_PRAMIN_VBIOS_OFFSET 0x700000u
+#define NV_LEGACY_VBIOS_PHYS 0x000c0000u
+#define NV_LEGACY_VBIOS_SIZE 0x00010000u
+
 /* ------------------------------------------------------------------ */
 /*  VBIOS table limits                                                 */
 /* ------------------------------------------------------------------ */
@@ -569,13 +578,13 @@ static inline u8 nv_bios_u8(struct nv_fermi_priv *priv, size_t off) {
 }
 
 static inline u16 nv_bios_u16(struct nv_fermi_priv *priv, size_t off) {
-	if (off + 1 >= priv->vbios_len)
+	if (priv->vbios_len < 2 || off > priv->vbios_len - 2)
 		return 0;
 	return (u16)priv->vbios[off] | ((u16)priv->vbios[off + 1] << 8);
 }
 
 static inline u32 nv_bios_u32(struct nv_fermi_priv *priv, size_t off) {
-	if (off + 3 >= priv->vbios_len)
+	if (priv->vbios_len < 4 || off > priv->vbios_len - 4)
 		return 0;
 	return (u32)priv->vbios[off] | ((u32)priv->vbios[off + 1] << 8) |
 	       ((u32)priv->vbios[off + 2] << 16) |

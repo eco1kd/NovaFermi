@@ -29,3 +29,9 @@ done
 "$CC" -std=gnu11 -O0 -g $WARN -I"$DIR/kstub" -I"$DIR/.." \
   "$DIR/test_phase4.c" -o "${OUT}_phase4"
 "${OUT}_phase4"
+
+if [ -f "$DIR/../gt430_vbios.rom" ]; then
+  "$CC" -std=gnu11 -O0 -g $WARN -I"$DIR/kstub" -I"$DIR/.." \
+    "$DIR/test_gt430_vbios.c" -o "${OUT}_gt430"
+  "${OUT}_gt430" "$DIR/../gt430_vbios.rom"
+fi

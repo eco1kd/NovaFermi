@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 #include <linux/ctype.h>
+#include <linux/io.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/pci.h>
@@ -31,16 +32,289 @@ MODULE_PARM_DESC(dump_tables,
 #define NV_BIT_MIN_HEADER_SIZE (NV_BIT_SIGNATURE_LEN + 6)
 #define NV_BIT_MIN_TOKEN_SIZE 6
 
+static bool nv_fermi_vbios_is_complete(struct nv_fermi_priv *priv) {
+  struct nv_bit_token bit_p;
+  size_t expected_len;
+  u32 perf, ptr;
+  u8 ver;
+
+  if (!priv->vbios || priv->vbios_len < 4 ||
+      priv->vbios[0] != 0x55 || priv->vbios[1] != 0xAA)
+    return false;
+  expected_len = (size_t)priv->vbios[2] * 512u;
+  if (expected_len >= 4096u && priv->vbios_len < expected_len)
+    return false;
+  if (nv_fermi_bit_find(priv, 'P', &bit_p) != 0)
+    return false;
+  if (bit_p.length < 4)
+    return false;
+  perf = nv_bios_u32(priv, bit_p.offset);
+  if (!perf || (u64)perf + 8 > (u64)priv->vbios_len)
+    return false;
+  ver = nv_bios_u8(priv, perf);
+  if (ver != 0x25 && ver != 0x30 && ver != 0x35 && ver != 0x40)
+    return false;
+  if (bit_p.version == 2) {
+    if (bit_p.length >= 0x10) {
+      ptr = nv_bios_u32(priv, (size_t)bit_p.offset + 0x0c);
+      if (ptr && (u64)ptr + 4 > (u64)priv->vbios_len)
+        return false;
+    }
+    if (bit_p.length >= 0x14) {
+      ptr = nv_bios_u32(priv, (size_t)bit_p.offset + 0x10);
+      if (ptr && (u64)ptr + 4 > (u64)priv->vbios_len)
+        return false;
+    }
+    if (bit_p.length >= 0x24) {
+      ptr = nv_bios_u32(priv, (size_t)bit_p.offset + 0x20);
+      if (ptr && (u64)ptr + 4 > (u64)priv->vbios_len)
+        return false;
+    }
+  }
+  return true;
+}
+
+static int nv_fermi_read_vbios_prom(struct nv_fermi_priv *priv) {
+  u32 w0;
+  u8 b0, b1, blocks;
+  size_t rom_size, off;
+
+  if (!nv_bar0_range_ok(priv, NV_PROM_VBIOS_OFFSET))
+    return -ENODEV;
+
+  w0 = nv_rd32(priv, NV_PROM_VBIOS_OFFSET);
+  if (priv->mmio_fault)
+    return -EIO;
+
+  b0 = (u8)(w0 & 0xffu);
+  b1 = (u8)((w0 >> 8) & 0xffu);
+  blocks = (u8)((w0 >> 16) & 0xffu);
+  if (b0 != 0x55 || b1 != 0xAA)
+    return -EINVAL;
+
+  rom_size = (size_t)blocks * 512u;
+  if (rom_size < 4096u || rom_size > NV_PROM_VBIOS_MAX_SIZE)
+    rom_size = 0x10000u;
+
+  if (!nv_bar0_range_ok(priv, NV_PROM_VBIOS_OFFSET + (u32)rom_size - 4u))
+    return -ENODEV;
+
+  priv->vbios = kmalloc(rom_size, GFP_KERNEL);
+  if (!priv->vbios)
+    return -ENOMEM;
+
+  for (off = 0; off < rom_size; off += 4) {
+    u32 v = nv_rd32(priv, NV_PROM_VBIOS_OFFSET + (u32)off);
+
+    if (priv->mmio_fault) {
+      kfree(priv->vbios);
+      priv->vbios = NULL;
+      return -EIO;
+    }
+    priv->vbios[off + 0] = (u8)(v & 0xffu);
+    priv->vbios[off + 1] = (u8)((v >> 8) & 0xffu);
+    priv->vbios[off + 2] = (u8)((v >> 16) & 0xffu);
+    priv->vbios[off + 3] = (u8)((v >> 24) & 0xffu);
+  }
+
+  priv->vbios_len = rom_size;
+  if (!nv_fermi_vbios_is_complete(priv)) {
+    kfree(priv->vbios);
+    priv->vbios = NULL;
+    priv->vbios_len = 0;
+    return -EINVAL;
+  }
+
+  pr_info(DRV_NAME ": VBIOS read via NV_PROM (0x%06x), size=%zu bytes, signature valid\n",
+          NV_PROM_VBIOS_OFFSET, priv->vbios_len);
+  return 0;
+}
+
+static int nv_fermi_read_pramin_window(struct nv_fermi_priv *priv,
+                                       size_t max_len) {
+  u32 w0;
+  u8 b0, b1, blocks;
+  size_t rom_size, off;
+
+  if (!nv_bar0_range_ok(priv, NV_PRAMIN_VBIOS_OFFSET))
+    return -ENODEV;
+
+  w0 = nv_rd32(priv, NV_PRAMIN_VBIOS_OFFSET);
+  if (priv->mmio_fault)
+    return -EIO;
+
+  b0 = (u8)(w0 & 0xffu);
+  b1 = (u8)((w0 >> 8) & 0xffu);
+  blocks = (u8)((w0 >> 16) & 0xffu);
+  if (b0 != 0x55 || b1 != 0xAA)
+    return -EINVAL;
+
+  rom_size = (size_t)blocks * 512u;
+  if (rom_size < 4096u || rom_size > max_len)
+    rom_size = max_len < 0x10000u ? max_len : 0x10000u;
+
+  if (!nv_bar0_range_ok(priv, NV_PRAMIN_VBIOS_OFFSET + (u32)rom_size - 4u))
+    return -ENODEV;
+
+  priv->vbios = kmalloc(rom_size, GFP_KERNEL);
+  if (!priv->vbios)
+    return -ENOMEM;
+
+  for (off = 0; off < rom_size; off += 4) {
+    u32 v = nv_rd32(priv, NV_PRAMIN_VBIOS_OFFSET + (u32)off);
+
+    if (priv->mmio_fault) {
+      kfree(priv->vbios);
+      priv->vbios = NULL;
+      return -EIO;
+    }
+    priv->vbios[off + 0] = (u8)(v & 0xffu);
+    priv->vbios[off + 1] = (u8)((v >> 8) & 0xffu);
+    priv->vbios[off + 2] = (u8)((v >> 16) & 0xffu);
+    priv->vbios[off + 3] = (u8)((v >> 24) & 0xffu);
+  }
+
+  priv->vbios_len = rom_size;
+  return 0;
+}
+
+static int nv_fermi_read_vbios_pramin(struct nv_fermi_priv *priv) {
+  static const u64 tail_offs[] = {0x10000ull, 0x20000ull, 0x100000ull};
+  u64 vram_size = 0;
+  size_t i;
+
+  if (!nv_bar0_range_ok(priv, NV_PRAMIN_VBIOS_OFFSET))
+    return -ENODEV;
+
+  /* On Fermi (GF108), the full VBIOS image is shadowed at the end of VRAM
+   * (typically vram_size - 0x10000 or vram_size - 0x20000).  Point
+   * NV_PBUS_BAR0_WINDOW (0x001700) there, read through PRAMIN (0x700000),
+   * and unconditionally restore 0x001700 afterwards. */
+  if (nv_bar0_range_ok(priv, NV_PFB_CSTATUS) &&
+      nv_bar0_range_ok(priv, NV_PBUS_BAR0_WINDOW)) {
+    u32 cstatus = nv_rd32(priv, NV_PFB_CSTATUS);
+
+    if (!priv->mmio_fault)
+      vram_size = (u64)(cstatus & 0xfffu) << 20;
+  }
+
+  if (vram_size >= 0x100000ull) {
+    u32 old_win = nv_rd32(priv, NV_PBUS_BAR0_WINDOW);
+
+    if (!priv->mmio_fault) {
+      for (i = 0; i < ARRAY_SIZE(tail_offs); i++) {
+        u64 vram_off;
+        u32 win, rb;
+        int ret;
+
+        if (vram_size < tail_offs[i])
+          continue;
+        vram_off = vram_size - tail_offs[i];
+        win = (u32)((vram_off >> 16) & 0x00ffffffu);
+
+        nv_wr32(priv, NV_PBUS_BAR0_WINDOW, win);
+        rb = nv_rd32(priv, NV_PBUS_BAR0_WINDOW);
+        if (priv->mmio_fault || (rb & 0x03ffffffu) != win) {
+          nv_wr32(priv, NV_PBUS_BAR0_WINDOW, old_win);
+          return -EIO;
+        }
+
+        ret = nv_fermi_read_pramin_window(priv, (size_t)tail_offs[i]);
+        nv_wr32(priv, NV_PBUS_BAR0_WINDOW, old_win);
+        if (ret == 0) {
+          if (nv_fermi_vbios_is_complete(priv)) {
+            pr_info(DRV_NAME ": VBIOS read via PRAMIN (VRAM 0x%llx, window 0x%06x), "
+                             "size=%zu bytes, signature valid\n",
+                    (unsigned long long)vram_off, win, priv->vbios_len);
+            return 0;
+          }
+          kfree(priv->vbios);
+          priv->vbios = NULL;
+          priv->vbios_len = 0;
+        }
+      }
+    }
+  }
+
+  /* Also try PRAMIN as-is (in case firmware or test harness already aimed
+   * 0x001700 at the VBIOS shadow). */
+  if (nv_fermi_read_pramin_window(priv, 0x100000u) == 0) {
+    pr_info(DRV_NAME ": VBIOS read via PRAMIN (0x%06x), size=%zu bytes, signature valid\n",
+            NV_PRAMIN_VBIOS_OFFSET, priv->vbios_len);
+    return 0;
+  }
+
+  return -ENOENT;
+}
+
+static int nv_fermi_read_vbios_legacy_shadow(struct nv_fermi_priv *priv) {
+  void __iomem *shadow;
+  u8 hdr[4];
+  size_t rom_size;
+
+  shadow = ioremap(NV_LEGACY_VBIOS_PHYS, NV_LEGACY_VBIOS_SIZE);
+  if (!shadow)
+    return -ENODEV;
+
+  memcpy_fromio(hdr, shadow, sizeof(hdr));
+  if (hdr[0] != 0x55 || hdr[1] != 0xAA) {
+    iounmap(shadow);
+    return -EINVAL;
+  }
+
+  rom_size = (size_t)hdr[2] * 512u;
+  if (rom_size < 4096u || rom_size > NV_LEGACY_VBIOS_SIZE)
+    rom_size = NV_LEGACY_VBIOS_SIZE;
+
+  priv->vbios = kmalloc(rom_size, GFP_KERNEL);
+  if (!priv->vbios) {
+    iounmap(shadow);
+    return -ENOMEM;
+  }
+
+  memcpy_fromio(priv->vbios, shadow, rom_size);
+  priv->vbios_len = rom_size;
+  iounmap(shadow);
+
+  if (!nv_fermi_vbios_is_complete(priv)) {
+    kfree(priv->vbios);
+    priv->vbios = NULL;
+    priv->vbios_len = 0;
+    return -EINVAL;
+  }
+
+  pr_info(DRV_NAME ": VBIOS read via legacy shadow (0x%05x), size=%zu bytes, signature valid\n",
+          NV_LEGACY_VBIOS_PHYS, priv->vbios_len);
+  return 0;
+}
+
 int nv_fermi_read_vbios(struct nv_fermi_priv *priv) {
   struct pci_dev *pdev = priv->pdev;
   void __iomem *rom;
   size_t rom_size;
 
+  /* 1. Direct SPI flash read via NV_PROM (0x300000): independent of VRAM
+   * shadowing and motherboard BIOS state. */
+  if (nv_fermi_read_vbios_prom(priv) == 0)
+    return 0;
+
+  /* 2. PRAMIN (0x700000) pointed at end of VRAM via NV_PBUS_BAR0_WINDOW
+   * (0x001700). */
+  if (nv_fermi_read_vbios_pramin(priv) == 0)
+    return 0;
+
+  /* 3. Legacy shadow VBIOS at physical 0xC0000 (64 KiB). Preferred over
+   * pci_map_rom() because PCI expansion ROM can be truncated on GF108
+   * (e.g. 55808 bytes vs 60928 bytes declared in vbios[2] * 512). */
+  if (nv_fermi_read_vbios_legacy_shadow(priv) == 0)
+    return 0;
+
+  /* 4. Fallback: PCI expansion ROM via pci_map_rom(). */
   rom = pci_map_rom(pdev, &rom_size);
-  if (!rom || !rom_size) {
-    pr_err(DRV_NAME ": failed to map the expansion ROM (VBIOS)\n");
+  if (!rom || rom_size < 2) {
     if (rom)
       pci_unmap_rom(pdev, rom);
+    pr_err(DRV_NAME ": failed to map expansion ROM (VBIOS)\n");
     return -ENODEV;
   }
 
@@ -52,22 +326,25 @@ int nv_fermi_read_vbios(struct nv_fermi_priv *priv) {
 
   memcpy_fromio(priv->vbios, rom, rom_size);
   priv->vbios_len = rom_size;
-
   pci_unmap_rom(pdev, rom);
 
-  if (priv->vbios_len < 2 || priv->vbios[0] != 0x55 || priv->vbios[1] != 0xAA) {
+  if (priv->vbios[0] != 0x55 || priv->vbios[1] != 0xAA) {
     pr_warn(DRV_NAME
-            ": VBIOS signature 0x55 0xAA not found (got 0x%02x 0x%02x) -- ROM "
-            "may not be directly accessible without an ACPI/legacy fallback\n",
-            priv->vbios_len >= 1 ? priv->vbios[0] : 0,
-            priv->vbios_len >= 2 ? priv->vbios[1] : 0);
+            ": PCI ROM signature 0x55 0xAA not found (got 0x%02x 0x%02x)\n",
+            priv->vbios[0], priv->vbios[1]);
     kfree(priv->vbios);
     priv->vbios = NULL;
     priv->vbios_len = 0;
     return -EINVAL;
   }
 
-  pr_info(DRV_NAME ": VBIOS read, size=%zu bytes, signature valid\n",
+  if (priv->vbios_len >= 4 && priv->vbios[2] &&
+      priv->vbios_len < (size_t)priv->vbios[2] * 512u) {
+    pr_warn(DRV_NAME ": PCI ROM truncated (%zu bytes, header declares %zu bytes)\n",
+            priv->vbios_len, (size_t)priv->vbios[2] * 512u);
+  }
+
+  pr_info(DRV_NAME ": VBIOS read via PCI ROM fallback, size=%zu bytes, signature valid\n",
           priv->vbios_len);
   return 0;
 }

@@ -8,3 +8,5 @@ Module.symvers
 modules.order
 .*.cmd
 *.dwo
+build/
+gt430_vbios.rom

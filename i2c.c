@@ -48,6 +48,7 @@ static const u8 nv_dcb41_port_to_drive[32] = {
 #define NV_I2C_PAD_BASE 0x00e500
 #define NV_I2C_PAD_CTL 0x00e50c
 #define NV_I2C_PAD_STRIDE 0x50
+#define NV_I2C_MAX_SHARED_PADS 8
 
 /* Bit positions inside the I2C data register */
 #define NV_I2C_BIT_SCL 0x00000001
@@ -183,9 +184,9 @@ static int nv_fermi_ccb_parse(struct nv_fermi_priv *priv) {
         ent.drive = nv_dcb41_port_to_drive[i2c_port & 0x1f];
         ent.auxch = dpaux_port;
         /* O3: the shared pad is the aux channel of the port pair, exactly
-         * as nouveau sets it (share = auxch); 0xff meant the pad mux was
-         * never switched for DCB 4.1 boards. */
-        ent.share = dpaux_port;
+         * as nouveau sets it (share = auxch). 0x1f means no DP-AUX port is
+         * paired, so keep share = 0xff to avoid writing unrelated registers. */
+        ent.share = (dpaux_port == 0x1f) ? 0xff : dpaux_port;
       }
     } else {
       u8 type = e[3];
@@ -531,6 +532,11 @@ static void nv_i2c_pad_use_i2c(struct nv_fermi_priv *priv,
 
   if (bus->share == 0xff)
     return;
+  if (bus->share >= NV_I2C_MAX_SHARED_PADS) {
+    pr_warn(DRV_NAME ": %s: shared pad %u out of range (max %u), skipping\n",
+            bus->name, bus->share, NV_I2C_MAX_SHARED_PADS - 1);
+    return;
+  }
 
   base = (u32)bus->share * NV_I2C_PAD_STRIDE;
   /* Shared-pad mux lives next to the GPIO bank registers: serialize with

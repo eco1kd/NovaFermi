@@ -125,7 +125,7 @@ int nv_fermi_parse_perf(struct nv_fermi_priv *priv) {
   }
 
   perf = nv_bios_u32(priv, bit_p.offset);
-  if (!perf || (size_t)perf + 8 > priv->vbios_len) {
+  if (!perf || (u64)perf + 8 > (u64)priv->vbios_len) {
     pr_warn(DRV_NAME ": PERF: pointer 0x%08x out of bounds\n", perf);
     return -EINVAL;
   }
@@ -153,6 +153,13 @@ int nv_fermi_parse_perf(struct nv_fermi_priv *priv) {
     pr_warn(DRV_NAME ": PERF: header looks corrupted (hdr=%u len=%u cnt=%u "
                      "snr=%u ssz=%u)\n",
             hdr, len, cnt, snr, ssz);
+    return -EINVAL;
+  }
+  if ((ver == 0x40 && len < 0x0c) ||
+      ((ver == 0x30 || ver == 0x35) && len < 0x12) ||
+      (ver == 0x25 && len < 0x0e)) {
+    pr_warn(DRV_NAME ": PERF: entry_len=%u too small for version 0x%02x\n",
+            len, ver);
     return -EINVAL;
   }
 

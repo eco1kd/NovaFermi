@@ -423,12 +423,13 @@ static void test_clock_status(void) {
   mmio_poke(0x137300, 0x00000002);
   mmio_poke(0x137310, 0x80000000);
 
-  CHECK_EQ(nv_fermi_clk_core_khz(P), 27000);
+  CHECK_EQ(nv_fermi_clk_core_khz(P), 13500);
   CHECK_EQ(nv_fermi_clk_mem_khz(P), 100000);
   CHECK_EQ(nv_hal_domain_khz(P, NV_CLK_CORE, &st.core_khz), 0);
+  CHECK_EQ(st.core_khz, 13500);
 
   CHECK_EQ(nv_hal_clock_status(P, &st), 0);
-  CHECK_EQ(st.core_khz, 27000);
+  CHECK_EQ(st.core_khz, 13500);
   CHECK_EQ(st.gpc_khz, 27000);
   CHECK_EQ(st.mem_khz, 100000);
   CHECK_EQ(st.mem_source, 2);
@@ -439,7 +440,7 @@ static void test_clock_status(void) {
   CHECK_EQ(st.eng[NV_CLK_ENG_CORE].divider, 2);
   CHECK_EQ(st.crystal_khz, 27000);
 
-  /* switch engine 0 to PLL 0: enabled, locked, N=8 M=1 P=1 -> 216 MHz */
+  /* switch engine 0 to PLL 0: enabled, locked, N=8 M=1 P=1 -> 216 MHz GPC (108 MHz core) */
   mmio_poke(0x137100, 0x00000001);
   mmio_poke(0x137000, 0x00020001);
   mmio_poke(0x137004, 0x00010801);
@@ -447,7 +448,8 @@ static void test_clock_status(void) {
   mmio_poke(0x137140, 0x00000000);
   mmio_poke(0x137250, 0x80000000);
   CHECK_EQ(nv_hal_clock_status(P, &st), 0);
-  CHECK_EQ(st.core_khz, 216000);
+  CHECK_EQ(st.gpc_khz, 216000);
+  CHECK_EQ(st.core_khz, 108000);
   CHECK_EQ(st.eng[NV_CLK_ENG_CORE].path, 1);
   CHECK_EQ(st.eng[NV_CLK_ENG_CORE].pll_idx, 0);
   CHECK(st.eng[NV_CLK_ENG_CORE].pll_enabled);
@@ -676,14 +678,14 @@ static void test_sysfs(void) {
 
   n = show(&dev_attr_clocks);
   CHECK(n > 0);
-  CHECK(strstr(sbuf, "core_khz: 27000\n") != NULL);
+  CHECK(strstr(sbuf, "core_khz: 13500\n") != NULL);
   CHECK(strstr(sbuf, "gpc_khz: 27000\n") != NULL);
   CHECK(strstr(sbuf, "mem_khz: 100000\n") != NULL);
   CHECK(strstr(sbuf, "pll_lock_timeout: 0\n") != NULL);
 
   n = show(&dev_attr_clock_status);
   CHECK(n > 0);
-  CHECK(strstr(sbuf, "core_khz 27000\n") != NULL);
+  CHECK(strstr(sbuf, "core_khz 13500\n") != NULL);
   CHECK(strstr(sbuf, "gpc_khz 27000\n") != NULL);
   CHECK(strstr(sbuf, "mem_source 2 mem_divider 2") != NULL);
   CHECK(strstr(sbuf, "eng 0 27000 0 0 crystal") != NULL);

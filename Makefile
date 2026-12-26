@@ -18,24 +18,29 @@ nv_fermi_drv-objs := core.o nv_hw.o vbios.o gpio.o i2c.o pstate.o clk.o \
 
 KDIR ?= /lib/modules/$(shell uname -r)/build
 PWD  := $(shell pwd)
+BUILD_DIR := $(PWD)/build
 MODDIR := /lib/modules/$(shell uname -r)/extra
+SRCS := $(wildcard $(PWD)/*.c $(PWD)/*.h)
 
 all:
-	$(MAKE) -C $(KDIR) M=$(PWD) modules
+	mkdir -p $(BUILD_DIR)
+	ln -sf $(PWD)/Makefile $(BUILD_DIR)/Makefile
+	for f in $(SRCS); do ln -sf "$$f" $(BUILD_DIR)/; done
+	$(MAKE) -C $(KDIR) M=$(BUILD_DIR) modules
 
 clean:
-	$(MAKE) -C $(KDIR) M=$(PWD) clean
+	rm -rf $(BUILD_DIR)
 
 load:
-	sudo insmod nv_fermi_drv.ko
+	sudo insmod $(BUILD_DIR)/nv_fermi_drv.ko
 
 unload:
 	sudo rmmod nv_fermi_drv
 
 install: all
-	sudo $(MAKE) -C $(KDIR) M=$(PWD) modules_install
+	sudo $(MAKE) -C $(KDIR) M=$(BUILD_DIR) modules_install
 	sudo mkdir -p $(MODDIR)
-	sudo cp nv_fermi_drv.ko $(MODDIR)/
+	sudo cp $(BUILD_DIR)/nv_fermi_drv.ko $(MODDIR)/
 	sudo depmod -a
 
 log:

@@ -13,7 +13,7 @@ It is a **monitor release**: no clock, voltage, fan or P-state is changed.
 | MMIO writes | only read-support writes - see below |
 | sysfs | 11 attributes, all 0444 (no `store()`) |
 | Host tests | `WERROR=1 sh tests/run_host_tests.sh` - pass |
-| Real hardware | **not tested on a real GF108 card** |
+| Real hardware | **verified** on physical GT 430 (`10de:0de1`, GF108, Linux 7.3 — all 11 sysfs attributes validated) |
 
 ## Contents
 
@@ -127,7 +127,7 @@ Notes:
 
 | Area | Files | Notes |
 |---|---|---|
-| PCI glue | `core.c` | probe/remove, suspend/resume, `dev_groups` sysfs, `hw_write_enable` module parameter (default 0) |
+| PCI glue | `core.c` | probe/remove, suspend/resume, `devm_device_add_group` sysfs, `hw_write_enable` module parameter (default 0) |
 | HAL | `nv_hw.c`, `nv_fermi_drv.h` | one operation table for all register/hardware access; read-only GF108 table; `set_clock` / `set_voltage` / `set_fan` are NULL |
 | VBIOS/DCB/GPIO/I2C (1.0.1) | `vbios.c`, `gpio.c`, `i2c.c` | unchanged from 1.0.1 |
 | PERF/P-state parser | `pstate.c` | PERF 0x40 (and 0x25/0x30/0x35), core/memory/other clocks, voltage reference, PCIe link code |
@@ -361,19 +361,23 @@ the I2C pad/latch, re-init the thermal sensor, re-read voltage and clocks.
 
 ## 10. Verification status
 
-* **Host tests**: `WERROR=1 sh tests/run_host_tests.sh` passes - Phase 3
-  (VBIOS/DCB/GPIO/I2C, 105 checks) and Phase 4 (HAL, PERF, clock/voltage/
-  thermal monitors, sysfs, write gate, readback, bounds check, 271 checks).
-  They run against synthetic register windows and synthetic VBIOS images
-  with stub kernel headers.
-* **Kernel module build**: `make` was not run in the environment where this
-  tree was prepared (no kernel headers there); build it on the target system.
-* **Real hardware**: not tested on a real GF108 card.  Register offsets,
-  PLL/divider formulas, fuse addresses, sensor registers and VBIOS table
-  layouts come from the Nouveau GF108 code paths and the VBIOS structure
-  definitions; they have only been exercised against synthetic data.  Treat
-  values reported on real hardware as unverified until compared with a
-  known-good source (Nouveau / nvidia-settings / VBIOS dump).
+* **Host tests**: `WERROR=1 make test` passes — Phase 3 (VBIOS/DCB/GPIO/I2C,
+  105 checks), Phase 4 (HAL, PERF, clock/voltage/thermal monitors, sysfs,
+  write gate, readback, bounds check, 273 checks), and real GT 430 VBIOS dump
+  tests (`tests/test_gt430_vbios.c` against `gt430_vbios.rom`, 63 checks).
+* **Kernel module build**: `make` builds `build/nv_fermi_drv.ko` cleanly with
+  zero warnings on Linux 7.3 (`arch1`), keeping the repository root free of
+  build artifacts.
+* **Real hardware**: full Phase 4a monitor-only validation completed on a
+  physical GeForce GT 430 (`10de:0de1`, GF108 `0x0c1080a1`, `0000:05:00.0`,
+  Linux 7.3.11-arch1-2) without `nouveau`. All 11 sysfs attributes match
+  `nouveau` / `lm_sensors` 1-to-1: `temp_c=37`, `core_khz=405000`,
+  `gpc_khz=810000`, `mem_khz=324000`, `voltage` VID `1` -> `900000 uV`
+  (`880..1080 mV`), `pstate_table` (`P3`/`P7`/`P15`), `fan_table` PWM
+  (`35..100%`, `2500 Hz`), `hw_fault=none`. VBIOS (`60928` bytes) is read
+  directly from `NV_PROM` (`0x300000`), with `PRAMIN` (`0x700000`), legacy
+  `0xC0000` shadow, and `pci_map_rom()` as fallbacks. See
+  [docs/HARDWARE_GT430.md](docs/HARDWARE_GT430.md) for full logs and tables.
 
 ## 11. Build, install, test
 
@@ -403,7 +407,9 @@ driver exposes.
 
 ## Documentation
 
+* `docs/PHASE3.md` - Phase 3 VBIOS/DCB/GPIO/I2C bring-up notes.
 * `docs/PHASE4.md` - what 1.0.2 adds, register map and limits.
+* `docs/HARDWARE_GT430.md` - real GF108 / GT 430 validation report, tables and logs.
 
 ## License
 

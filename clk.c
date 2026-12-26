@@ -181,8 +181,10 @@ static u32 nv_clk_read_eng(struct nv_fermi_priv *priv, int idx) {
   return sclk;
 }
 
+/* On GF108, engine 0 (GPC PLL) runs at the shader clock (2x core); real core
+ * clock is half of the GPC PLL frequency. */
 u32 nv_fermi_clk_core_khz(struct nv_fermi_priv *priv) {
-  return nv_clk_read_eng(priv, NV_CLK_ENG_CORE);
+  return nv_clk_read_eng(priv, NV_CLK_ENG_CORE) / 2u;
 }
 
 /* PERF clock domain -> engine clock index (the two enums use different
@@ -215,6 +217,8 @@ int nv_fermi_clk_domain_engine(int dom) {
 u32 nv_fermi_clk_domain_khz(struct nv_fermi_priv *priv, int dom) {
   int idx;
 
+  if (dom == NV_CLK_CORE)
+    return nv_fermi_clk_core_khz(priv);
   if (dom == NV_CLK_MEMORY)
     return nv_fermi_clk_mem_khz(priv);
   idx = nv_fermi_clk_domain_engine(dom);
@@ -357,9 +361,9 @@ int nv_fermi_clk_status(struct nv_fermi_priv *priv,
     }
   }
 
-  /* Memory clock path */
-  out->core_khz = out->eng[NV_CLK_ENG_CORE].khz;
-  out->gpc_khz = out->core_khz;
+  /* Memory clock path. On GF108, engine 0 (GPC PLL) is 2x core_khz. */
+  out->gpc_khz = out->eng[NV_CLK_ENG_CORE].khz;
+  out->core_khz = out->gpc_khz / 2u;
   out->mem_khz = nv_fermi_clk_mem_khz(priv);
   mem_sel = nv_rd32(priv, NV_MEM_SEL_REG);
   mem_src = nv_rd32(priv, NV_MEM_SRC_REG);

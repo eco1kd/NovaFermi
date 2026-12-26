@@ -140,7 +140,7 @@ static int nv_fermi_parse_vmap(struct nv_fermi_priv *priv) {
     priv->vmap.max0 = nv_bios_u8(priv, ptr + 0x7);
     priv->vmap.max1 = nv_bios_u8(priv, ptr + 0x8);
     priv->vmap.max2 =
-        len >= 0xc ? nv_bios_u8(priv, ptr + 0xc) : 0xff;
+        hdr > 0xc ? nv_bios_u8(priv, ptr + 0xc) : 0xff;
   }
 
   for (i = 0; i < cnt; i++) {
@@ -567,6 +567,8 @@ static int nv_fermi_parse_volt_table(struct nv_fermi_priv *priv) {
     t->max_uv = nv_bios_u32(priv, ptr + 0x0e);
     t->base_uv = nv_bios_u32(priv, ptr + 0x12) & 0x00ffffffu;
     if (flags & 1) {
+      if (t->hdr < 0x1a || !nv_bios_range_ok(priv, ptr, 0x1a))
+        return -EINVAL;
       t->type = NV_VOLT_TYPE_PWM;
       t->pwm_freq_hz = nv_bios_u32(priv, ptr + 0x05) / 1000;
       t->pwm_range_uv = nv_bios_u32(priv, ptr + 0x16);
