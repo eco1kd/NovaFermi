@@ -136,3 +136,24 @@ writes_blocked: 0
 ==> hw_write_enable <==
 0
 ```
+
+## 5. Phase 4b Gated Hardware Control Verification (`hw_write_enable=1`)
+
+Verified live Ring 0 hardware control and automatic rollback on `0000:05:00.0` (Linux `7.3.11-arch1-2`) behind `hw_write_enable=1`:
+
+### 5.1 PWM Fan Control (`fan_duty_percent` & `PPWR` Load Counters)
+- **PWM Controller**: `GPIO 16` (`NV_GPIO_FAN`) -> `ctrl=0x00e28c`, `idx=0`, `divs=540`, boot `duty=189` (`35%`, masked with `& 0x7fffffff`).
+- **Live control**: `35%` -> `75%` (`duty=405`) -> `10%` safely clamped to VBIOS `min_duty` (`35%`) -> full register restoration on `rmmod` (`hw_fault: none`).
+- **PPWR Engine Counters (`0x10a504..0x10a54c`)**: 5 slots (`Ref`, `GR`, `FB`, `VDEC`, `CE`) active at `202.5 MHz` (`gpu_busy_percent` & `gpu_busy_detail`).
+
+### 5.2 GPIO VID Voltage Control (`voltage_target_uv`)
+- **Board electrical finding**: `GPIO 5` (`VID0`, `raw e5 04 00 21`) is open-drain (`od=1`) with an external board pull-up holding sense bit `0x00400000` high (`1`). `GPIO 6` (`VID1`, `0x20`) and `GPIO 7` (`VID2`, `0x20`) are push-pull (`od=0`).
+- **Live switching**: `900000 uV` (`VID 1`) <-> `1080000 uV` (`VID 5`) verified via sense bits; `880000 uV` (`VID 0`) verified via `dir`/`out` control bits with `udelay(195)` settling and full rollback on `rmmod` (`hw_fault: none`).
+
+### 5.3 P-State & Core PLL Switching (`pstate_target`, `mem_reclock_enable=0`)
+- **Core PLL & GPC mux**: `0x137000` locks cleanly from `27 MHz` crystal reference (`0x137120=0`, `0x137140=0x81200000`) with `ENB_LCKDET` (`0x10`) kept `0` after lock; `0x137100` bit `0` switches inside the `PTHERM` DI/DT window (`0x020004`, `0x020160..0x0201a0`) before updating post-divider `0x137250` (`0x00003f3f`).
+- **Live transition sequence (zero display artifacts on active `simple-framebuffer`)**:
+  - `P7` (boot): `core=405000 kHz`, `gpc=810000 kHz`, `mem=324000 kHz`, `uv=900000` (`VID 1`)
+  - `P15`: `core=698625 kHz`, `gpc=1397250 kHz`, `mem=324000 kHz`, `uv=1080000` (`VID 5`)
+  - `P3`: `core=50625 kHz`, `gpc=101250 kHz`, `mem=324000 kHz`, `uv=900000` (`VID 1`)
+  - `rmmod` rollback: restored to `405000 / 810000 / 324000 kHz` @ `900000 uV` (`hw_fault: none`).
