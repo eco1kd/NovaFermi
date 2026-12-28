@@ -55,6 +55,7 @@ static void nv_fermi_release(struct nv_fermi_priv *priv)
 {
 	struct pci_dev *pdev = priv->pdev;
 
+	nv_fermi_fan_restore(priv);
 	nv_fermi_i2c_fini(priv);
 	kfree(priv->vbios);
 	priv->vbios = NULL;
@@ -77,6 +78,7 @@ static int nv_fermi_monitor_resume(struct nv_fermi_priv *priv)
 		pr_warn(DRV_NAME ": resume: thermal sensor re-init failed (%d)\n",
 			ret);
 	(void)nv_fermi_volt_init(priv);
+	(void)nv_fermi_pmu_init(priv);
 	nv_fermi_log_clocks(priv);
 	return priv->mmio_fault ? -EIO : 0;
 }
@@ -170,6 +172,9 @@ static int nv_fermi_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (nv_fermi_volt_init(priv))
 		pr_info(DRV_NAME ": voltage monitor unavailable; reported as such\n");
 	(void)nv_fermi_parse_fan_table(priv);
+	(void)nv_fermi_fan_init(priv);
+	if (nv_fermi_pmu_init(priv))
+		pr_info(DRV_NAME ": PPWR busyness counters unavailable\n");
 
 	if (priv->mmio_fault) {
 		pr_err(DRV_NAME ": probe aborted: MMIO register 0x%06x (+4) is outside BAR0 (%llu bytes)\n",
@@ -224,6 +229,7 @@ static int nv_fermi_suspend_dev(struct device *dev)
 
 	if (!priv)
 		return 0;
+	nv_fermi_fan_restore(priv);
 	pci_save_state(priv->pdev);
 	return pci_set_power_state(priv->pdev, PCI_D3hot);
 }

@@ -357,8 +357,8 @@ struct nv_therm_status {
 	enum nv_therm_state state;
 };
 
-/* Decoded VBIOS fan table (BIT 'P' v2 + 0x58, version 0x10).  Read-only:
- * 1.0.2 reports what the table says and never drives the fan PWM. */
+/* Decoded VBIOS fan table (BIT 'P' v2 + 0x58, version 0x10, or Fermi
+ * thermal table fallback). */
 struct nv_fan_table {
 	bool present;
 	u8 version;
@@ -366,6 +366,24 @@ struct nv_fan_table {
 	u8 min_duty;
 	u8 max_duty;
 	u32 pwm_freq_hz;
+};
+
+/* ------------------------------------------------------------------ */
+/*  Phase 4b: PPWR hardware busyness counters                          */
+/* ------------------------------------------------------------------ */
+
+enum nv_pmu_slot {
+	NV_PMU_SLOT_GR = 0,
+	NV_PMU_SLOT_FB,
+	NV_PMU_SLOT_VDEC,
+	NV_PMU_SLOT_CE,
+	NV_PMU_SLOT_COUNT,
+};
+
+struct nv_pmu_busy {
+	u8 pct[NV_PMU_SLOT_COUNT];
+	u32 raw_ref;
+	u32 raw_cnt[NV_PMU_SLOT_COUNT];
 };
 
 /* ------------------------------------------------------------------ */
@@ -476,7 +494,7 @@ struct nv_fermi_priv {
 	u32 pwm_lo_uv;
 	u32 pwm_hi_uv;
 
-	/* Phase 4 (1.0.2): thermal monitor */
+	/* Phase 4 (1.0.2): thermal monitor & Phase 4b PWM fan control */
 	bool therm_fused;
 	bool therm_ready;
 	int temp_c;
@@ -485,6 +503,25 @@ struct nv_fermi_priv {
 	u32 therm_errors;
 	int therm_last_error;
 	struct nv_fan_table fan_table;
+	bool fan_pwm_valid;
+	bool fan_pwm_inverted;
+	bool fan_pwm_modified;
+	u8 fan_pwm_line;
+	u32 fan_pwm_ctrl;
+	u32 fan_pwm_bit;
+	u32 fan_pwm_idx;
+	u32 fan_saved_e100;
+	u32 fan_saved_ctrl;
+	u32 fan_saved_divs;
+	u32 fan_saved_duty;
+	u32 fan_saved_gpio_reg;
+	u32 fan_saved_gpio_val;
+
+	/* Phase 4b: PPWR hardware busyness counters (0x10a504..0x10a54c) */
+	bool pmu_ready;
+	bool pmu_primed;
+	u32 pmu_last_ref;
+	u32 pmu_last_cnt[NV_PMU_SLOT_COUNT];
 
 	/* Phase 4 (1.0.2): MMIO bounds fault (set by the register accessors
 	 * when an access would leave BAR0; probe aborts if it is set) */
@@ -692,15 +729,23 @@ int nv_fermi_voltage_get_uv(struct nv_fermi_priv *priv, u32 *out_uv);
 int nv_fermi_pwm_volt_get_duty(struct nv_fermi_priv *priv, u32 *duty,
 			       u32 *divs);
 
-/* therm.c - thermal monitor and read-only fan table decode */
+/* therm.c - thermal monitor, fan table decode, and gated PWM fan control */
 int nv_fermi_fuse_read(struct nv_fermi_priv *priv, u32 addr, u32 *out);
 int nv_fermi_therm_init(struct nv_fermi_priv *priv);
 int nv_fermi_temp_c(struct nv_fermi_priv *priv);
 int nv_fermi_therm_status(struct nv_fermi_priv *priv,
 			  struct nv_therm_status *out);
 int nv_fermi_parse_fan_table(struct nv_fermi_priv *priv);
+int nv_fermi_fan_init(struct nv_fermi_priv *priv);
+void nv_fermi_fan_restore(struct nv_fermi_priv *priv);
+int nv_fermi_fan_get_percent(struct nv_fermi_priv *priv, int *percent);
+int nv_fermi_fan_set_percent(struct nv_fermi_priv *priv, int percent);
 int nv_fermi_pwm_info(u8 line, u32 *ctrl, u32 *bit, u32 *idx);
 u32 nv_fermi_pwm_clock(struct nv_fermi_priv *priv);
+
+/* pmu.c - PPWR hardware busyness counters */
+int nv_fermi_pmu_init(struct nv_fermi_priv *priv);
+int nv_fermi_pmu_sample(struct nv_fermi_priv *priv, struct nv_pmu_busy *out);
 
 /* sysfs.c - read-only telemetry interface */
 extern const struct attribute_group nv_fermi_attr_group;

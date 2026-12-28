@@ -14,7 +14,7 @@ obj-m += nv_fermi_drv.o
 #   therm.o     thermal monitor, fuse read, read-only fan table decode
 #   sysfs.o     read-only telemetry attributes
 nv_fermi_drv-objs := core.o nv_hw.o vbios.o gpio.o i2c.o pstate.o clk.o \
-	voltbios.o volt.o therm.o sysfs.o
+	voltbios.o volt.o therm.o pmu.o sysfs.o
 
 KDIR ?= /lib/modules/$(shell uname -r)/build
 PWD  := $(shell pwd)

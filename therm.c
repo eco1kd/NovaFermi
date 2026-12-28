@@ -81,6 +81,14 @@ MODULE_PARM_DESC(therm_max_c,
 #define NV_THERM_SETUP_A_ON 0x80000000u
 #define NV_THERM_SETUP_B_MASK 0x80000003u
 
+#define NV_FAN_PWM_E100 0x00e100u
+#define NV_FAN_PWM_DIVS(idx) (0x00e114u + ((idx) * 8u))
+#define NV_FAN_PWM_DUTY(idx) (0x00e118u + ((idx) * 8u))
+#define NV_FAN_PWM_DUTY_MASK 0x7fffffffu
+#define NV_FAN_PWM_UPDATE_BIT 0x80000000u
+#define NV_FAN_PWM_TIMEOUT_US 2000u
+#define NV_FAN_PWM_POLL_STEP_US 5u
+
 /* The highest temperature a GF108 board can plausibly report. */
 #define NV_THERM_MAX_PLAUSIBLE_C 200u
 
@@ -432,5 +440,213 @@ int nv_fermi_therm_status(struct nv_fermi_priv *priv,
     out->state = NV_THERM_WARN;
   else
     out->state = NV_THERM_OK;
+  return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Phase 4b: gated PWM fan control (hw_write_enable=1)                */
+/* ------------------------------------------------------------------ */
+
+static u32 nv_fan_gpio_bank_reg(u8 line) {
+  static const u32 regs[4] = {0x00e104u, 0x00e108u, 0x00e280u, 0x00e284u};
+
+  return line < 32 ? regs[line >> 3] : 0;
+}
+
+static bool nv_fan_pwm_bar0_ok(struct nv_fermi_priv *priv, u32 ctrl, u32 idx,
+                               u32 gpio_reg) {
+  return nv_bar0_range_ok(priv, NV_FAN_PWM_E100) &&
+         nv_bar0_range_ok(priv, ctrl) &&
+         nv_bar0_range_ok(priv, NV_FAN_PWM_DIVS(idx)) &&
+         nv_bar0_range_ok(priv, NV_FAN_PWM_DUTY(idx)) &&
+         (!gpio_reg || nv_bar0_range_ok(priv, gpio_reg));
+}
+
+/* Discover the fan PWM controller from DCB GPIO NV_GPIO_FAN and snapshot
+ * the boot register values for safe rollback on error, suspend, or remove. */
+int nv_fermi_fan_init(struct nv_fermi_priv *priv) {
+  const struct nv_gpio_entry *g;
+  u32 ctrl = 0, bit = 0, idx = 0, gpio_reg;
+
+  priv->fan_pwm_valid = false;
+  priv->fan_pwm_modified = false;
+  priv->fan_pwm_inverted = false;
+
+  g = nv_fermi_gpio_find(priv, NV_GPIO_FAN);
+  if (!g)
+    return -ENOENT;
+  if (nv_fermi_pwm_info(g->line, &ctrl, &bit, &idx))
+    return -ENODEV;
+
+  gpio_reg = nv_fan_gpio_bank_reg(g->line);
+  if (!nv_fan_pwm_bar0_ok(priv, ctrl, idx, gpio_reg))
+    return -ENODEV;
+
+  priv->fan_pwm_line = g->line;
+  priv->fan_pwm_ctrl = ctrl;
+  priv->fan_pwm_bit = bit;
+  priv->fan_pwm_idx = idx;
+  priv->fan_pwm_inverted = !(g->log[1] & 1u) && (g->log[0] & 1u);
+
+  priv->fan_saved_e100 = nv_rd32(priv, NV_FAN_PWM_E100);
+  priv->fan_saved_ctrl = nv_rd32(priv, ctrl);
+  priv->fan_saved_divs = nv_rd32(priv, NV_FAN_PWM_DIVS(idx));
+  priv->fan_saved_duty =
+      nv_rd32(priv, NV_FAN_PWM_DUTY(idx)) & NV_FAN_PWM_DUTY_MASK;
+  priv->fan_saved_gpio_reg = gpio_reg;
+  priv->fan_saved_gpio_val = gpio_reg ? nv_rd32(priv, gpio_reg) : 0;
+  if (priv->mmio_fault)
+    return -EIO;
+
+  priv->fan_pwm_valid = true;
+  pr_info(DRV_NAME ": fan: PWM line %u ctrl=0x%06x bit=%u idx=%u divs=%u "
+                   "duty=%u (saved for rollback)\n",
+          priv->fan_pwm_line, priv->fan_pwm_ctrl, priv->fan_pwm_bit,
+          priv->fan_pwm_idx, priv->fan_saved_divs, priv->fan_saved_duty);
+  return 0;
+}
+
+static void nv_fermi_fan_rollback_hw(struct nv_fermi_priv *priv) {
+  u32 idx = priv->fan_pwm_idx;
+
+  if (!priv->fan_pwm_valid)
+    return;
+  if (!nv_fan_pwm_bar0_ok(priv, priv->fan_pwm_ctrl, idx,
+                          priv->fan_saved_gpio_reg))
+    return;
+
+  nv_wr32(priv, NV_FAN_PWM_DIVS(idx), priv->fan_saved_divs);
+  nv_wr32(priv, NV_FAN_PWM_DUTY(idx),
+          (priv->fan_saved_duty & NV_FAN_PWM_DUTY_MASK) |
+              NV_FAN_PWM_UPDATE_BIT);
+  nv_wr32(priv, priv->fan_pwm_ctrl, priv->fan_saved_ctrl);
+  if (priv->fan_pwm_ctrl != NV_FAN_PWM_E100)
+    nv_wr32(priv, NV_FAN_PWM_E100, priv->fan_saved_e100);
+  if (priv->fan_saved_gpio_reg)
+    nv_wr32(priv, priv->fan_saved_gpio_reg, priv->fan_saved_gpio_val);
+}
+
+/* Restore boot PWM/GPIO fan registers on driver remove or suspend when the
+ * driver modified fan PWM state. */
+void nv_fermi_fan_restore(struct nv_fermi_priv *priv) {
+  if (!priv || !priv->fan_pwm_valid || !priv->fan_pwm_modified)
+    return;
+  nv_fermi_fan_rollback_hw(priv);
+  priv->fan_pwm_modified = false;
+  pr_info(DRV_NAME ": fan: restored boot PWM/GPIO registers\n");
+}
+
+/* Read current fan PWM duty in percent (0..100). Always masks bit 31
+ * (NV_FAN_PWM_UPDATE_BIT) on 0x00e118 + idx*8 per GF108 hardware invariant. */
+int nv_fermi_fan_get_percent(struct nv_fermi_priv *priv, int *percent) {
+  u32 divs, duty;
+
+  if (!priv || !percent)
+    return -EINVAL;
+  if (!priv->fan_pwm_valid)
+    return -ENODEV;
+  if (!nv_fan_pwm_bar0_ok(priv, priv->fan_pwm_ctrl, priv->fan_pwm_idx, 0))
+    return -EIO;
+
+  divs = nv_rd32(priv, NV_FAN_PWM_DIVS(priv->fan_pwm_idx));
+  duty = nv_rd32(priv, NV_FAN_PWM_DUTY(priv->fan_pwm_idx)) &
+         NV_FAN_PWM_DUTY_MASK;
+  if (priv->mmio_fault)
+    return -EIO;
+  if (!divs)
+    return -ENODATA;
+  if (duty > divs)
+    duty = divs;
+  if (priv->fan_pwm_inverted)
+    duty = divs - duty;
+  *percent = (int)(((u64)duty * 100ull + (u64)divs / 2ull) / (u64)divs);
+  if (*percent < 0)
+    *percent = 0;
+  if (*percent > 100)
+    *percent = 100;
+  return 0;
+}
+
+/* Set fan PWM duty in percent (0..100). Must be called through nv_hal_set_fan()
+ * which enforces hw_write_enable=1 and checks hw_fault.
+ * Values below VBIOS fan_table.min_duty are clamped up to min_duty (and above
+ * max_duty clamped down to max_duty) so the fan cannot be stalled. */
+int nv_fermi_fan_set_percent(struct nv_fermi_priv *priv, int percent) {
+  u32 divs, target_duty, reg_duty, waited = 0, rb = 0;
+  int eff_pct = percent;
+  int ret;
+
+  if (!priv)
+    return -EINVAL;
+  if (percent < 0 || percent > 100)
+    return -EINVAL;
+  if (!priv->fan_pwm_valid)
+    return -ENODEV;
+  if (!nv_fan_pwm_bar0_ok(priv, priv->fan_pwm_ctrl, priv->fan_pwm_idx,
+                          priv->fan_saved_gpio_reg))
+    return -EIO;
+
+  if (priv->fan_table.present) {
+    if (eff_pct < priv->fan_table.min_duty)
+      eff_pct = priv->fan_table.min_duty;
+    if (priv->fan_table.max_duty && eff_pct > priv->fan_table.max_duty)
+      eff_pct = priv->fan_table.max_duty;
+  }
+
+  divs = nv_rd32(priv, NV_FAN_PWM_DIVS(priv->fan_pwm_idx));
+  if (priv->mmio_fault)
+    return -EIO;
+  if (!divs)
+    return -ENODATA;
+
+  target_duty = (u32)(((u64)divs * (u64)eff_pct + 50ull) / 100ull);
+  if (target_duty > divs)
+    target_duty = divs;
+  if (priv->fan_pwm_inverted)
+    target_duty = divs - target_duty;
+  target_duty &= NV_FAN_PWM_DUTY_MASK;
+
+  nv_mask32(priv, priv->fan_pwm_ctrl, 1u << priv->fan_pwm_bit,
+            1u << priv->fan_pwm_bit);
+  reg_duty = NV_FAN_PWM_DUTY(priv->fan_pwm_idx);
+  nv_wr32(priv, reg_duty, target_duty | NV_FAN_PWM_UPDATE_BIT);
+  if (priv->mmio_fault) {
+    nv_fermi_fan_rollback_hw(priv);
+    nv_fermi_hw_fault_set(priv, "fan_pwm_mmio", -EIO, (int)priv->fan_pwm_idx);
+    return -EIO;
+  }
+
+  /* Wait for hardware to clear bit 31 (update trigger), bounded to 2 ms. */
+  while (nv_rd32(priv, reg_duty) & NV_FAN_PWM_UPDATE_BIT) {
+    if (priv->mmio_fault) {
+      nv_fermi_fan_rollback_hw(priv);
+      nv_fermi_hw_fault_set(priv, "fan_pwm_mmio", -EIO,
+                            (int)priv->fan_pwm_idx);
+      return -EIO;
+    }
+    if (waited >= NV_FAN_PWM_TIMEOUT_US) {
+      nv_fermi_fan_rollback_hw(priv);
+      nv_fermi_hw_fault_set(priv, "fan_pwm_timeout", -ETIMEDOUT,
+                            (int)priv->fan_pwm_idx);
+      pr_err_ratelimited(DRV_NAME ": fan: PWM update bit31 timeout at 0x%06x\n",
+                         reg_duty);
+      return -ETIMEDOUT;
+    }
+    udelay(NV_FAN_PWM_POLL_STEP_US);
+    waited += NV_FAN_PWM_POLL_STEP_US;
+  }
+
+  ret = nv_hal_readback(priv, reg_duty, NV_FAN_PWM_DUTY_MASK, target_duty, &rb);
+  if (ret) {
+    nv_fermi_fan_rollback_hw(priv);
+    nv_fermi_hw_fault_set(priv, "fan_pwm_readback", -EIO,
+                          (int)priv->fan_pwm_idx);
+    pr_err_ratelimited(DRV_NAME ": fan: PWM readback mismatch at 0x%06x "
+                       "(got 0x%08x expected 0x%08x)\n",
+                       reg_duty, rb & NV_FAN_PWM_DUTY_MASK, target_duty);
+    return -EIO;
+  }
+
+  priv->fan_pwm_modified = true;
   return 0;
 }

@@ -23,6 +23,7 @@
 #include "../voltbios.c"
 #include "../volt.c"
 #include "../therm.c"
+#include "../pmu.c"
 #include "../sysfs.c"
 
 #define FAKE_SIZE 0x138000u
@@ -32,6 +33,8 @@ static struct nv_fermi_priv *P;
 static struct device test_dev;
 static int fails;
 static int checks;
+/* 0 = hardware clears PWM bit31 on write; 1 = bit31 stuck; 2 = corrupt duty */
+static int pwm_sim_mode;
 
 #define CHECK(cond) do { \
   checks++; \
@@ -61,6 +64,12 @@ void nv_test_wr32(void *addr, u32 val) {
   if (!fake_regs || off + 4 > FAKE_SIZE) {
     printf("FATAL: write outside fake BAR0 at 0x%zx\n", off);
     exit(2);
+  }
+  if (off == 0x00e118u) {
+    if (pwm_sim_mode == 0)
+      val &= ~0x80000000u; /* simulate hardware clearing update trigger */
+    else if (pwm_sim_mode == 2)
+      val = 0x00000123u; /* simulate readback mismatch (bit31 cleared) */
   }
   *(u32 *)(fake_regs + off) = val;
 }
@@ -597,12 +606,13 @@ static void test_write_gate(void) {
   CHECK_EQ(nv_hal_set_voltage(P, 900000), -EPERM);
   CHECK_EQ(nv_hal_set_fan(P, 50), -EPERM);
 
-  /* even with the gate open there is no write path in 1.0.2 */
+  /* even with the gate open, clock/voltage have no callback; set_fan is
+   * implemented but returns -ENODEV when no fan PWM GPIO was initialized. */
   P->hw_write_enable = true;
   CHECK_EQ(nv_hal_write_gate(P, "test"), 0);
   CHECK_EQ(nv_hal_set_clock(P, NV_CLK_CORE, 100000, NULL), -EOPNOTSUPP);
   CHECK_EQ(nv_hal_set_voltage(P, 900000), -EOPNOTSUPP);
-  CHECK_EQ(nv_hal_set_fan(P, 50), -EOPNOTSUPP);
+  CHECK_EQ(nv_hal_set_fan(P, 50), -ENODEV);
 
   /* a latched hardware fault closes the gate for good */
   nv_fermi_hw_fault_set(P, "test_fault", -EIO, 0);
@@ -805,6 +815,156 @@ static void test_sysfs_fault(void) {
   CHECK(strstr(sbuf, "unavailable (-5)") != NULL);
 }
 
+static void test_fan_pwm_and_rollback(void) {
+  int pct = -1;
+  ssize_t n;
+
+  pwm_sim_mode = 0;
+  build_bios(1, 1, 0, 0);
+  CHECK_EQ(setup_board(), 0);
+  CHECK_EQ(bring_up(), 0);
+  CHECK_EQ(nv_fermi_parse_fan_table(P), 0);
+
+  /* Inject DCB GPIO NV_GPIO_FAN on line 16 (0x10 -> ctrl 0x00e28c, bit 0, idx 0) */
+  P->gpio_entries[P->gpio_entry_count].line = 16;
+  P->gpio_entries[P->gpio_entry_count].func = NV_GPIO_FAN;
+  P->gpio_entries[P->gpio_entry_count].log[0] = 0;
+  P->gpio_entries[P->gpio_entry_count].log[1] = 1;
+  P->gpio_entries[P->gpio_entry_count].param = 1;
+  P->gpio_entry_count++;
+
+  /* Seed boot PWM registers; bit 31 set on 0x00e118 to verify & 0x7fffffff mask */
+  mmio_poke(0x00e100, 0x00000000u);
+  mmio_poke(0x00e28c, 0x00000001u);
+  mmio_poke(0x00e280, 0x00000005u);
+  mmio_poke(0x00e114, 1000u);
+  mmio_poke(0x00e118, 0x800001f4u); /* 500 | bit31 -> 50% */
+
+  CHECK_EQ(nv_fermi_fan_init(P), 0);
+  CHECK(P->fan_pwm_valid);
+  CHECK_EQ(P->fan_saved_divs, 1000);
+  CHECK_EQ(P->fan_saved_duty, 500);
+  CHECK_EQ(nv_fermi_fan_get_percent(P, &pct), 0);
+  CHECK_EQ(pct, 50);
+
+  /* sysfs show masks bit31; store refuses when hw_write_enable=0 */
+  CHECK_EQ(dev_attr_fan_duty_percent.attr.mode, 0644);
+  n = show(&dev_attr_fan_duty_percent);
+  CHECK(n > 0);
+  CHECK_EQ(strcmp(sbuf, "50\n"), 0);
+  CHECK_EQ(dev_attr_fan_duty_percent.store(&test_dev, &dev_attr_fan_duty_percent,
+                                           "60\n", 3), -EPERM);
+
+  /* Enable write gate: request 20% -> clamped to VBIOS min_duty (30%) -> 300 ticks */
+  P->hw_write_enable = true;
+  CHECK_EQ(dev_attr_fan_duty_percent.store(&test_dev, &dev_attr_fan_duty_percent,
+                                           "20\n", 3), 3);
+  CHECK_EQ(mmio_peek(0x00e118), 300u);
+  CHECK_EQ(nv_fermi_fan_get_percent(P, &pct), 0);
+  CHECK_EQ(pct, 30);
+
+  /* Valid 75% write -> 750 ticks */
+  CHECK_EQ(nv_hal_set_fan(P, 75), 0);
+  CHECK_EQ(mmio_peek(0x00e118), 750u);
+  CHECK_EQ(nv_hal_set_fan(P, 101), -EINVAL);
+
+  /* Restore brings back saved boot duty (500) */
+  nv_fermi_fan_restore(P);
+  CHECK_EQ(mmio_peek(0x00e118), 500u);
+  CHECK(!P->fan_pwm_modified);
+
+  /* Timeout when bit31 stays stuck -> rollback + hw_fault latched */
+  pwm_sim_mode = 1;
+  CHECK_EQ(nv_hal_set_fan(P, 80), -ETIMEDOUT);
+  CHECK(P->hw_fault);
+  CHECK_EQ(mmio_peek(0x00e118) & 0x7fffffffu, 500u);
+  CHECK_EQ(nv_hal_set_fan(P, 60), -EHWPOISON);
+
+  /* Readback mismatch -> rollback + hw_fault latched */
+  P->hw_fault = false;
+  P->hw_write_enable = true;
+  pwm_sim_mode = 2;
+  CHECK_EQ(nv_hal_set_fan(P, 65), -EIO);
+  CHECK(P->hw_fault);
+  CHECK_EQ(mmio_peek(0x00e114), 1000u);
+  CHECK_EQ(mmio_peek(0x00e28c), 0x00000001u);
+  pwm_sim_mode = 0;
+}
+
+static void test_ppwr_busyness(void) {
+  struct nv_pmu_busy busy;
+  ssize_t n;
+
+  build_bios(1, 1, 0, 0);
+  CHECK_EQ(setup_board(), 0);
+  CHECK_EQ(bring_up(), 0);
+
+  CHECK_EQ(nv_fermi_pmu_init(P), 0);
+  CHECK(P->pmu_ready);
+  CHECK_EQ(mmio_peek(0x10a504), 0x00000000u);
+  CHECK_EQ(mmio_peek(0x10a50c) & 3u, 3u);
+  CHECK_EQ(mmio_peek(0x10a514), 0x00000001u);
+  CHECK_EQ(mmio_peek(0x10a51c) & 3u, 2u);
+  CHECK_EQ(mmio_peek(0x10a524), 0x00000080u);
+  CHECK_EQ(mmio_peek(0x10a534), 0x00000070u);
+  CHECK_EQ(mmio_peek(0x10a544), 0x00180000u);
+
+  /* First sample primes counters and returns 0% */
+  mmio_poke(0x10a508, 1000u);
+  mmio_poke(0x10a518, 100u);
+  mmio_poke(0x10a528, 200u);
+  mmio_poke(0x10a538, 300u);
+  mmio_poke(0x10a548, 400u);
+  CHECK_EQ(nv_fermi_pmu_sample(P, &busy), 0);
+  CHECK_EQ(busy.pct[NV_PMU_SLOT_GR], 0);
+  CHECK_EQ(busy.raw_ref, 1000u);
+
+  /* Zero ref delta -> 0% */
+  CHECK_EQ(nv_fermi_pmu_sample(P, &busy), 0);
+  CHECK_EQ(busy.pct[NV_PMU_SLOT_GR], 0);
+
+  /* Normal delta: ref +1000, gr +500 (50%), fb +250 (25%), vdec +100 (10%), ce +750 (75%) */
+  mmio_poke(0x10a508, 2000u);
+  mmio_poke(0x10a518, 600u);
+  mmio_poke(0x10a528, 450u);
+  mmio_poke(0x10a538, 400u);
+  mmio_poke(0x10a548, 1150u);
+  CHECK_EQ(nv_fermi_pmu_sample(P, &busy), 0);
+  CHECK_EQ(busy.pct[NV_PMU_SLOT_GR], 50);
+  CHECK_EQ(busy.pct[NV_PMU_SLOT_FB], 25);
+  CHECK_EQ(busy.pct[NV_PMU_SLOT_VDEC], 10);
+  CHECK_EQ(busy.pct[NV_PMU_SLOT_CE], 75);
+
+  /* 31-bit wrap-around with bit 31 set:
+   * ref: 0x7fffff00 -> 0x000002e8 (delta = 1000)
+   * gr:  0x7fffff80 -> 0x00000174 (delta = 500 -> 50%) */
+  P->pmu_last_ref = 0x7fffff00u;
+  P->pmu_last_cnt[NV_PMU_SLOT_GR] = 0x7fffff80u;
+  P->pmu_last_cnt[NV_PMU_SLOT_FB] = 0x7fffff00u;
+  P->pmu_last_cnt[NV_PMU_SLOT_VDEC] = 0x7fffff00u;
+  P->pmu_last_cnt[NV_PMU_SLOT_CE] = 0x7fffff00u;
+  mmio_poke(0x10a508, 0x800002e8u);
+  mmio_poke(0x10a518, 0x80000174u);
+  mmio_poke(0x10a528, 0x80000000u);
+  mmio_poke(0x10a538, 0x7fffff00u);
+  mmio_poke(0x10a548, 0x800002e8u);
+  n = show(&dev_attr_gpu_busy_percent);
+  CHECK(n > 0);
+  CHECK_EQ(strcmp(sbuf, "50\n"), 0);
+  CHECK_EQ(dev_attr_gpu_busy_percent.attr.mode, 0444);
+  CHECK_EQ(dev_attr_gpu_busy_detail.attr.mode, 0444);
+
+  /* Second sysfs check via gpu_busy_detail */
+  mmio_poke(0x10a508, 0x000006d0u); /* +1000 */
+  mmio_poke(0x10a518, 0x00000494u); /* +800 -> 80% */
+  mmio_poke(0x10a528, 0x00000064u); /* +100 -> 10% */
+  mmio_poke(0x10a538, 0x7fffff00u); /* +0 -> 0% */
+  mmio_poke(0x10a548, 0x0000034cu); /* +100 -> 10% */
+  n = show(&dev_attr_gpu_busy_detail);
+  CHECK(n > 0);
+  CHECK(strstr(sbuf, "gr:80 fb:10 vdec:0 ce:10\n") != NULL);
+}
+
 int main(void) {
   test_perf_parse();
   test_volt_tables();
@@ -822,6 +982,8 @@ int main(void) {
   test_sysfs();
   test_sysfs_no_sensor();
   test_sysfs_fault();
+  test_fan_pwm_and_rollback();
+  test_ppwr_busyness();
   teardown_board();
   free(fake_regs);
   fake_regs = NULL;

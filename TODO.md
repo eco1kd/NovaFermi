@@ -28,11 +28,12 @@ Current version: **1.0.2** (`main`, Phase 4a — read-only monitor layer for NVI
 
 ## Current / Next — Phase 4b (Controlled Power & Clock Management, `hw_write_enable=1`)
 
+- [x] Implement thermal-aware fan PWM control (`nv_hw_ops.set_fan`, `fan_duty_percent` `0644` behind `hw_write_enable=1`, `min_duty` clamp, 2 ms bit-31 poll, readback, rollback + `hw_fault`, restore on suspend/remove).
+- [x] Implement PPWR hardware busyness counters (`pmu.c`, 5-slot `0x10a504..0x10a54c`, 31-bit wrap-around deltas, `gpu_busy_percent`, `gpu_busy_detail`).
 - [ ] Parse BIT `'C'` PLL limits table and BIT `'M'` RAMCFG/DDR3 timing table from GT 430 VBIOS.
 - [ ] Implement safe core/GPC clock switching via `nv_hw_ops.set_clock` with bounded PLL lock wait, readback verification, and rollback.
 - [ ] Implement safe voltage switching (GPIO VID / PWM) via `nv_hw_ops.set_voltage` strictly within VBIOS-verified uV bounds (`880..1080 mV` on GT 430).
 - [ ] Implement safe two-step DDR3 memory clock switching after RAM/timing compatibility verification.
-- [ ] Implement thermal-aware fan PWM control (`nv_hw_ops.set_fan`, GPIO line 16 / `0x00e28c`) backed by the decoded VBIOS fan table.
 
 ## Planned — Phase 5 (Governor & Display)
 - [ ] Dynamic P-state / thermal governor (load & temperature-driven transitions with thermal throttling).

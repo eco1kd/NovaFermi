@@ -112,6 +112,10 @@ static int nv_hw_gf108_thermal_status(struct nv_fermi_priv *priv,
   return nv_fermi_therm_status(priv, out);
 }
 
+static int nv_hw_gf108_set_fan(struct nv_fermi_priv *priv, int percent) {
+  return nv_fermi_fan_set_percent(priv, percent);
+}
+
 static const struct nv_hw_ops nv_hw_gf108_ops = {
     .name = "gf108",
     .read32 = nv_hw_gf108_read32,
@@ -125,10 +129,11 @@ static const struct nv_hw_ops nv_hw_gf108_ops = {
     .voltage_capabilities = nv_hw_gf108_voltage_capabilities,
     .read_temperature = nv_hw_gf108_read_temperature,
     .thermal_status = nv_hw_gf108_thermal_status,
-    /* No state-changing operation exists in 1.0.2. */
+    /* Phase 4b: set_fan implemented behind hw_write_enable=1; clock/voltage
+     * writes remain NULL until later Phase 4b milestones. */
     .set_clock = NULL,
     .set_voltage = NULL,
-    .set_fan = NULL,
+    .set_fan = nv_hw_gf108_set_fan,
 };
 
 const struct nv_hw_ops *nv_fermi_hw_gf108(void) {

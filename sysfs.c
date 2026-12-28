@@ -395,12 +395,99 @@ static ssize_t fan_table_show(struct device *dev,
   len += sysfs_emit_at(buf, len, "min_duty: %u\n", f->min_duty);
   len += sysfs_emit_at(buf, len, "max_duty: %u\n", f->max_duty);
   len += sysfs_emit_at(buf, len, "pwm_freq_hz: %u\n", f->pwm_freq_hz);
-  len += sysfs_emit_at(buf, len, "fan_control: not implemented "
-                                 "(read-only)\n");
+  len += sysfs_emit_at(buf, len, "fan_control: %s\n",
+                       priv->hw_write_enable ? "enabled (hw_write_enable=1)"
+                                             : "gated (hw_write_enable=0)");
   mutex_unlock(&priv->mon_lock);
   return len;
 }
 static DEVICE_ATTR_RO(fan_table);
+
+static ssize_t fan_duty_percent_show(struct device *dev,
+                                     struct device_attribute *attr __maybe_unused,
+                                     char *buf) {
+  struct nv_fermi_priv *priv = nv_mon_priv(dev);
+  int pct = 0, ret;
+
+  if (!priv)
+    return -ENODEV;
+  mutex_lock(&priv->mon_lock);
+  ret = nv_fermi_fan_get_percent(priv, &pct);
+  mutex_unlock(&priv->mon_lock);
+  if (ret)
+    return sysfs_emit(buf, "unavailable (%d)\n", ret);
+  return sysfs_emit(buf, "%d\n", pct);
+}
+
+static ssize_t fan_duty_percent_store(struct device *dev,
+                                      struct device_attribute *attr __maybe_unused,
+                                      const char *buf, size_t count) {
+  struct nv_fermi_priv *priv = nv_mon_priv(dev);
+  unsigned int val = 0;
+  int ret;
+
+  if (!priv)
+    return -ENODEV;
+  ret = kstrtouint(buf, 10, &val);
+  if (ret)
+    return ret;
+  if (val > 100u)
+    return -EINVAL;
+
+  mutex_lock(&priv->mon_lock);
+  ret = nv_hal_set_fan(priv, (int)val);
+  mutex_unlock(&priv->mon_lock);
+  if (ret)
+    return ret;
+  return (ssize_t)count;
+}
+static DEVICE_ATTR_RW(fan_duty_percent);
+
+/* ---- PPWR GPU busyness ---------------------------------------------- */
+
+static ssize_t gpu_busy_percent_show(struct device *dev,
+                                     struct device_attribute *attr __maybe_unused,
+                                     char *buf) {
+  struct nv_fermi_priv *priv = nv_mon_priv(dev);
+  struct nv_pmu_busy busy;
+  int ret;
+
+  if (!priv)
+    return -ENODEV;
+  mutex_lock(&priv->mon_lock);
+  ret = nv_fermi_pmu_sample(priv, &busy);
+  mutex_unlock(&priv->mon_lock);
+  if (ret)
+    return sysfs_emit(buf, "unavailable (%d)\n", ret);
+  return sysfs_emit(buf, "%u\n", busy.pct[NV_PMU_SLOT_GR]);
+}
+static DEVICE_ATTR_RO(gpu_busy_percent);
+
+static ssize_t gpu_busy_detail_show(struct device *dev,
+                                    struct device_attribute *attr __maybe_unused,
+                                    char *buf) {
+  struct nv_fermi_priv *priv = nv_mon_priv(dev);
+  struct nv_pmu_busy busy;
+  int ret;
+
+  if (!priv)
+    return -ENODEV;
+  mutex_lock(&priv->mon_lock);
+  ret = nv_fermi_pmu_sample(priv, &busy);
+  mutex_unlock(&priv->mon_lock);
+  if (ret)
+    return sysfs_emit(buf, "unavailable (%d)\n", ret);
+  return sysfs_emit(buf,
+                    "gr:%u fb:%u vdec:%u ce:%u\n"
+                    "raw_ref:%u raw_gr:%u raw_fb:%u raw_vdec:%u raw_ce:%u\n",
+                    busy.pct[NV_PMU_SLOT_GR], busy.pct[NV_PMU_SLOT_FB],
+                    busy.pct[NV_PMU_SLOT_VDEC], busy.pct[NV_PMU_SLOT_CE],
+                    busy.raw_ref, busy.raw_cnt[NV_PMU_SLOT_GR],
+                    busy.raw_cnt[NV_PMU_SLOT_FB],
+                    busy.raw_cnt[NV_PMU_SLOT_VDEC],
+                    busy.raw_cnt[NV_PMU_SLOT_CE]);
+}
+static DEVICE_ATTR_RO(gpu_busy_detail);
 
 /* ---- safety state --------------------------------------------------- */
 
@@ -447,12 +534,13 @@ static ssize_t hw_write_enable_show(struct device *dev,
 static DEVICE_ATTR_RO(hw_write_enable);
 
 static struct attribute *nv_fermi_attrs[] = {
-    &dev_attr_clocks.attr,        &dev_attr_clock_status.attr,
-    &dev_attr_pstate_table.attr,  &dev_attr_voltage.attr,
-    &dev_attr_voltage_table.attr, &dev_attr_voltage_caps.attr,
-    &dev_attr_temp_c.attr,        &dev_attr_thermal_status.attr,
-    &dev_attr_fan_table.attr,     &dev_attr_hw_fault.attr,
-    &dev_attr_hw_write_enable.attr,
+    &dev_attr_clocks.attr,           &dev_attr_clock_status.attr,
+    &dev_attr_pstate_table.attr,     &dev_attr_voltage.attr,
+    &dev_attr_voltage_table.attr,    &dev_attr_voltage_caps.attr,
+    &dev_attr_temp_c.attr,           &dev_attr_thermal_status.attr,
+    &dev_attr_fan_table.attr,        &dev_attr_fan_duty_percent.attr,
+    &dev_attr_gpu_busy_percent.attr, &dev_attr_gpu_busy_detail.attr,
+    &dev_attr_hw_fault.attr,         &dev_attr_hw_write_enable.attr,
     NULL,
 };
 
