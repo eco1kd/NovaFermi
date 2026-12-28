@@ -41,6 +41,23 @@ static int gpio_sim_bad_readback;
 static int gpio_sim_corrupt_od_ctrl;
 /* Bitmask of GPIO lines 0..7 in bank 0 (0x00e104) with strong external OD pull-up (sense=1). */
 static u32 gpio_bank0_od_mask;
+/* PLL lock simulator: 1 = auto-set lock bit 17 when PLL enabled; 0 = timeout */
+static int pll_sim_auto_lock = 1;
+/* When non-zero, 0x137100 bit 0 only switches when PTHERM DI/DT bracket is active */
+static int ptherm_sim_require_didt;
+/* Order log of GPC mux ('M') and post-divider ('D') changes inside a switch */
+static char gpc_seq[64];
+static int gpc_seq_n;
+static int forbidden_reg_hits;
+enum { TRACE_VOLT = 1, TRACE_CORE = 2, TRACE_MEM = 3 };
+static int trace_ops[32];
+static int trace_cnt;
+
+static void trace_reset(void) { trace_cnt = 0; }
+static void trace_push(int op) {
+  if (trace_cnt < 32 && (trace_cnt == 0 || trace_ops[trace_cnt - 1] != op))
+    trace_ops[trace_cnt++] = op;
+}
 
 #define CHECK(cond) do { \
   checks++; \
@@ -61,6 +78,8 @@ u32 nv_test_rd32(const void *addr) {
     printf("FATAL: read outside fake BAR0 at 0x%zx\n", off);
     exit(2);
   }
+  if (nv_gf108_reg_forbidden((u32)off))
+    forbidden_reg_hits++;
   return *(const u32 *)(fake_regs + off);
 }
 
@@ -70,6 +89,57 @@ void nv_test_wr32(void *addr, u32 val) {
   if (!fake_regs || off + 4 > FAKE_SIZE) {
     printf("FATAL: write outside fake BAR0 at 0x%zx\n", off);
     exit(2);
+  }
+  if (nv_gf108_reg_forbidden((u32)off))
+    forbidden_reg_hits++;
+  if (off == 0x00e104u)
+    trace_push(TRACE_VOLT);
+  else if (off == 0x137004u || off == 0x1371d0u)
+    trace_push(TRACE_CORE);
+  else if (off == 0x132004u || off == 0x137310u)
+    trace_push(TRACE_MEM);
+  if (off == 0x137100u && ptherm_sim_require_didt) {
+    u32 prev = *(const u32 *)(fake_regs + off);
+    u32 ctrl1 = *(const u32 *)(fake_regs + 0x020004u);
+    u32 f2 = *(const u32 *)(fake_regs + 0x020160u);
+    u32 f3 = *(const u32 *)(fake_regs + 0x020180u);
+    u32 f4 = *(const u32 *)(fake_regs + 0x0201a0u);
+    bool didt_on = ((ctrl1 & 0x1ffu) == 0u) && (f2 == 0x000e008eu) &&
+                   (f3 == 0x0000000eu) && (f4 == 0x00004040u);
+
+    if (!didt_on)
+      val = (val & ~1u) | (prev & 1u); /* reject GPC mux change without PTHERM bracket */
+    /* Real GF108: the glitch-free mux gets no clock edge (and refuses to
+     * switch) once the output divider enable 0x137250 bit 31 is cleared. */
+    if (!(*(const u32 *)(fake_regs + 0x137250u) & 0x80000000u))
+      val = (val & ~1u) | (prev & 1u);
+    if ((val ^ prev) & 1u) {
+      if (gpc_seq_n < 63)
+        gpc_seq[gpc_seq_n++] = 'M';
+    }
+  }
+  if (off == 0x137250u && ptherm_sim_require_didt) {
+    u32 prev = *(const u32 *)(fake_regs + off);
+
+    if (val != prev && gpc_seq_n < 63)
+      gpc_seq[gpc_seq_n++] = 'D';
+  }
+  if (off == 0x137000u) {
+    /* Core PLL only locks when ref divider 0x137140 bit 31 (enable) is set! */
+    bool ref_ok = !!(*(const u32 *)(fake_regs + 0x137140u) & 0x80000000u);
+
+    if ((val & 0x1u) && pll_sim_auto_lock && ref_ok)
+      val |= 0x00020000u;
+    else
+      val &= ~0x00020000u;
+  } else if (off == 0x132000u) {
+    /* MPLL only locks when ref divider 0x137330 bit 31 (enable) is set! */
+    bool ref_ok = !!(*(const u32 *)(fake_regs + 0x137330u) & 0x80000000u);
+
+    if ((val & 0x1u) && pll_sim_auto_lock && ref_ok)
+      val |= 0x00020000u;
+    else
+      val &= ~0x00020000u;
   }
   if (off == 0x00e118u) {
     if (pwm_sim_mode == 0)
@@ -641,12 +711,15 @@ static void test_write_gate(void) {
   CHECK_EQ(nv_hal_set_voltage(P, 900000), -EPERM);
   CHECK_EQ(nv_hal_set_fan(P, 50), -EPERM);
 
-  /* even with the gate open, set_clock has no callback; set_voltage succeeds
-   * for a valid VBIOS table point (and rejects invalid uV); set_fan returns
-   * -ENODEV when no fan PWM GPIO was initialized. */
+  /* even with the gate open, display hub clocks remain refused (-EOPNOTSUPP);
+   * set_clock/set_voltage succeed on valid targets; set_fan returns -ENODEV
+   * when no fan PWM GPIO was initialized. */
   P->hw_write_enable = true;
   CHECK_EQ(nv_hal_write_gate(P, "test"), 0);
-  CHECK_EQ(nv_hal_set_clock(P, NV_CLK_CORE, 100000, NULL), -EOPNOTSUPP);
+  CHECK_EQ(nv_hal_set_clock(P, NV_CLK_HUBK01, 100000, NULL), -EOPNOTSUPP);
+  CHECK_EQ(nv_hal_set_clock(P, NV_CLK_HUBK06, 100000, NULL), -EOPNOTSUPP);
+  CHECK_EQ(nv_hal_set_clock(P, NV_CLK_HUBK07, 100000, NULL), -EOPNOTSUPP);
+  CHECK_EQ(nv_hal_set_clock(P, NV_CLK_CORE, 216000, NULL), 0);
   CHECK_EQ(nv_hal_set_voltage(P, 900000), 0);
   CHECK_EQ(nv_hal_set_voltage(P, 912345), -EINVAL);
   CHECK_EQ(nv_hal_set_fan(P, 50), -ENODEV);
@@ -1136,6 +1209,221 @@ static void test_voltage_set_and_rollback(void) {
   gpio_bank0_od_mask = 0;
 }
 
+static void test_pstate_switch_and_invariants(void) {
+  static const u8 raw_g5[4] = {0xe5, 0x04, 0x00, 0x21};
+  static const u8 raw_g6[4] = {0xe6, 0x05, 0x00, 0x20};
+  static const u8 raw_g7[4] = {0xe7, 0x06, 0x00, 0x20};
+  u32 bank, core_khz = 0, mem_khz = 0;
+  u8 active = 0;
+  ssize_t n;
+
+  pll_sim_auto_lock = 1;
+  ptherm_sim_require_didt = 1;
+  forbidden_reg_hits = 0;
+  gpio_sim_bad_readback = 0;
+  gpio_sim_corrupt_od_ctrl = 0;
+  gpio_bank0_od_mask = (1u << 5);
+
+  build_bios(1, 1, 0, 0);
+  CHECK_EQ(setup_board(), 0);
+
+  /* Seed boot PTHERM registers (must be restored after every GPC mux switch) */
+  mmio_poke(0x020004, 0x000001ffu);
+  mmio_poke(0x020130, 0x00000200u);
+  mmio_poke(0x020160, 0x00000011u);
+  mmio_poke(0x020180, 0x00000022u);
+  mmio_poke(0x0201a0, 0x00000033u);
+
+  /* Seed GT 430 SPPLL0/1 = 1620 MHz (crystal 27 MHz * 60 / 1) */
+  mmio_poke(0x00e800, 0x00000001u);
+  mmio_poke(0x00e804, (60u << 8) | 1u);
+  mmio_poke(0x00e820, 0x00000001u);
+  mmio_poke(0x00e824, (60u << 8) | 1u);
+  /* Seed real GT 430 boot P7 state: engine 0 on divider path (SPPLL0 / 4 = 810 MHz GPC -> 405 MHz core),
+   * core PLL 0x137000 AND ref 0x137120/0x137140 initially 0 (off), MCLK = 324 MHz on divider path. */
+  mmio_poke(0x137120, 0x00000000u);
+  mmio_poke(0x137140, 0x00000000u);
+  mmio_poke(0x137000, 0x00000000u);
+  mmio_poke(0x137004, 0x00000000u);
+  mmio_poke(0x137100, 0x00000000u); /* engine 0 on divider path */
+  mmio_poke(0x137160, 0x00000003u); /* VCO SPPLL0 (1620 MHz) */
+  mmio_poke(0x1371d0, 0x80000002u); /* div = 2+2 = 4 -> 810 MHz GPC (405 MHz core) */
+  mmio_poke(0x137250, 0x80000100u); /* output divider enabled (bit 31), PLL-path field = 1 */
+  mmio_poke(0x1373f0, 0x00000000u); /* memory on divider path */
+  mmio_poke(0x137360, 0x00000001u);
+  mmio_poke(0x137300, 0x00000003u); /* VCO SPPLL0 (1620 MHz) */
+  mmio_poke(0x137310, 0x80000008u); /* div = 8+2 = 10 -> 324 MHz */
+  mmio_poke(0x137320, 0x00000000u);
+  mmio_poke(0x137330, 0x00000000u);
+
+  /* Configure GT 430 P-states: P3 (50.5/135 @ 880mV), P7 (405/324 @ 900mV), P15 (700/535 @ 1080mV) */
+  P->pstate_count = 3;
+  memset(P->pstates, 0, sizeof(P->pstates));
+  P->pstates[0].pstate = 3;  P->pstates[0].freq[NV_CLK_CORE] = 101000;  P->pstates[0].freq[NV_CLK_MEMORY] = 135000; P->pstates[0].uv = 880000;  P->pstates[0].uv_valid = true;
+  P->pstates[1].pstate = 7;  P->pstates[1].freq[NV_CLK_CORE] = 810000;  P->pstates[1].freq[NV_CLK_MEMORY] = 324000; P->pstates[1].uv = 900000;  P->pstates[1].uv_valid = true;
+  P->pstates[2].pstate = 15; P->pstates[2].freq[NV_CLK_CORE] = 1400000; P->pstates[2].freq[NV_CLK_MEMORY] = 535000; P->pstates[2].uv = 1080000; P->pstates[2].uv_valid = true;
+
+  /* Configure GT 430 GPIO VID0..2 & sparse 0x30 table */
+  P->gpio_valid = true;
+  P->gpio_entry_count = 3;
+  memset(P->gpio_entries, 0, sizeof(P->gpio_entries));
+  CHECK_EQ(nv_fermi_gpio_decode(raw_g5, 0x40, 4, &P->gpio_entries[0]), 0);
+  CHECK_EQ(nv_fermi_gpio_decode(raw_g6, 0x40, 4, &P->gpio_entries[1]), 0);
+  CHECK_EQ(nv_fermi_gpio_decode(raw_g7, 0x40, 4, &P->gpio_entries[2]), 0);
+  memset(&P->volt_table, 0, sizeof(P->volt_table));
+  P->volt_table.present = true; P->volt_table.version = 0x30;
+  P->volt_table.type = NV_VOLT_TYPE_GPIO; P->volt_table.vidmask = 0x07;
+  P->volt_table.min_uv = 880000; P->volt_table.max_uv = 1080000;
+  P->volt_table.entry_count = 4;
+  P->volt_table.entries[0].vid = 0; P->volt_table.entries[0].uv = 880000;
+  P->volt_table.entries[1].vid = 1; P->volt_table.entries[1].uv = 900000;
+  P->volt_table.entries[2].vid = 3; P->volt_table.entries[2].uv = 990000;
+  P->volt_table.entries[3].vid = 5; P->volt_table.entries[3].uv = 1080000;
+  P->vid_mask = 0x07; P->volt_ready = true; P->volt_gpio_writable = true;
+  P->volt_saved_bank_mask = 0x01;
+  P->volt_vid_bank_bits[0] = (0x3u << 20) | (0x3u << 24) | (0x3u << 28);
+  bank = (0x4u << 20) | (0x1u << 24) | (0x1u << 28); /* VID 1 = 900 mV */
+  mmio_poke(0x00e104, bank);
+  P->volt_saved_bank_val[0] = bank;
+
+  CHECK_EQ(nv_fermi_clk_init(P), 0);
+  CHECK(P->clk_saved);
+
+  /* Active P-state at boot is P7; pstate_target is 0644 and refuses writes at gate=0 */
+  CHECK_EQ(dev_attr_pstate_target.attr.mode, 0644);
+  n = show(&dev_attr_pstate_target);
+  CHECK(n > 0);
+  CHECK_EQ(strcmp(sbuf, "7\n"), 0);
+  CHECK_EQ(dev_attr_pstate_target.store(&test_dev, &dev_attr_pstate_target,
+                                        "15\n", 3), -EPERM);
+
+  /* Open gate: reject unknown P-state 99 */
+  P->hw_write_enable = true;
+  CHECK_EQ(nv_fermi_pstate_set(P, 99), -EINVAL);
+
+  /* Default mode (mem_reclock_enable=0): voltage + core clock switch, MCLK and
+   * all memory PLL/mux registers stay untouched (no screen artifacts). */
+  CHECK(!P->mem_reclock_enable);
+  CHECK_EQ(nv_hal_set_clock(P, NV_CLK_MEMORY, 535000, NULL), -EOPNOTSUPP);
+  {
+    static const u32 memregs[] = {0x132000, 0x132004, 0x1373f0, 0x137360,
+                                  0x137300, 0x137310, 0x137320, 0x137330};
+    u32 snap[ARRAY_SIZE(memregs)];
+    size_t k;
+
+    for (k = 0; k < ARRAY_SIZE(memregs); k++)
+      snap[k] = mmio_peek(memregs[k]);
+
+    trace_reset();
+    CHECK_EQ(nv_fermi_pstate_set(P, 15), 0);
+    CHECK_EQ(trace_cnt, 2);
+    CHECK_EQ(trace_ops[0], TRACE_VOLT);
+    CHECK_EQ(trace_ops[1], TRACE_CORE);
+    CHECK_EQ(nv_fermi_pstate_get_active(P, &active), 0);
+    CHECK_EQ(active, 15);
+    CHECK_EQ(nv_hal_read_clock(P, &core_khz, &mem_khz), 0);
+    CHECK_EQ(mem_khz, 324000);
+
+    trace_reset();
+    CHECK_EQ(nv_fermi_pstate_set(P, 3), 0);
+    CHECK_EQ(trace_cnt, 2);
+    CHECK_EQ(trace_ops[0], TRACE_CORE);
+    CHECK_EQ(trace_ops[1], TRACE_VOLT);
+    CHECK_EQ(nv_fermi_pstate_get_active(P, &active), 0);
+    CHECK_EQ(active, 3);
+    CHECK_EQ(nv_hal_read_clock(P, &core_khz, &mem_khz), 0);
+    CHECK_EQ(mem_khz, 324000);
+
+    for (k = 0; k < ARRAY_SIZE(memregs); k++)
+      CHECK_EQ(mmio_peek(memregs[k]), snap[k]);
+    CHECK_EQ(forbidden_reg_hits, 0);
+  }
+  nv_fermi_clk_restore(P);
+  nv_fermi_volt_restore(P);
+  CHECK_EQ(nv_fermi_pstate_get_active(P, &active), 0);
+  CHECK_EQ(active, 7);
+
+  /* Experimental mode (mem_reclock_enable=1): full VOLT/CORE/MEM ordering */
+  P->mem_reclock_enable = true;
+
+  /* Rising P7 -> P15: voltage MUST rise BEFORE core & mem clocks;
+   * 0x137120/0x137140 and 0x137320/0x137330 armed with bit 31 before lock; ENB_LCKDET=0 */
+  trace_reset();
+  gpc_seq_n = 0;
+  CHECK_EQ(dev_attr_pstate_target.store(&test_dev, &dev_attr_pstate_target,
+                                        "15\n", 3), 3);
+  /* GPC: mux 0x137100 switches first, post-divider 0x137250 fields after it;
+   * bit 31 of 0x137250 is never cleared. */
+  gpc_seq[gpc_seq_n] = '\0';
+  CHECK_EQ(strcmp(gpc_seq, "MD"), 0);
+  CHECK_EQ(mmio_peek(0x137250) & 0x80000000u, 0x80000000u);
+  CHECK_EQ(mmio_peek(0x137250) & 0x00003f3fu, 0u);
+  CHECK_EQ(mmio_peek(0x137100) & 1u, 1u);
+  CHECK(trace_cnt >= 3);
+  CHECK_EQ(trace_ops[0], TRACE_VOLT);
+  CHECK_EQ(trace_ops[1], TRACE_CORE);
+  CHECK_EQ(trace_ops[2], TRACE_MEM);
+  CHECK_EQ(mmio_peek(0x137140) & 0x80000000u, 0x80000000u);
+  CHECK_EQ(mmio_peek(0x137330) & 0x80000000u, 0x80000000u);
+  CHECK_EQ(mmio_peek(0x137000) & 0x10u, 0u); /* ENB_LCKDET MUST stay 0 */
+  CHECK_EQ(mmio_peek(0x132000) & 0x10u, 0u);
+  /* Verify all 4 PTHERM registers restored after GPC mux switch */
+  CHECK_EQ(mmio_peek(0x020004), 0x000001ffu);
+  CHECK_EQ(mmio_peek(0x020160), 0x00000011u);
+  CHECK_EQ(mmio_peek(0x020180), 0x00000022u);
+  CHECK_EQ(mmio_peek(0x0201a0), 0x00000033u);
+  CHECK_EQ(nv_fermi_pstate_get_active(P, &active), 0);
+  CHECK_EQ(active, 15);
+  CHECK_EQ(forbidden_reg_hits, 0);
+
+  /* Falling P15 -> P3: clocks (mem, core) MUST drop BEFORE voltage;
+   * switches back to divider path and disables unused PLLs. */
+  trace_reset();
+  gpc_seq_n = 0;
+  CHECK_EQ(dev_attr_pstate_target.store(&test_dev, &dev_attr_pstate_target,
+                                        "3\n", 2), 2);
+  gpc_seq[gpc_seq_n] = '\0';
+  CHECK(gpc_seq[0] == 'M'); /* mux first, never a divider change before it */
+  CHECK_EQ(mmio_peek(0x137250) & 0x80000000u, 0x80000000u);
+  CHECK(trace_cnt >= 3);
+  CHECK_EQ(trace_ops[0], TRACE_MEM);
+  CHECK_EQ(trace_ops[1], TRACE_CORE);
+  CHECK_EQ(trace_ops[2], TRACE_VOLT);
+  CHECK_EQ(mmio_peek(0x137100) & 0x1u, 0u); /* engine 0 back on divider path */
+  CHECK_EQ(mmio_peek(0x137000) & 0x11u, 0u); /* unused core PLL off, ENB_LCKDET=0 */
+  CHECK_EQ(mmio_peek(0x132000) & 0x1u, 0u);  /* unused MPLL off */
+  CHECK_EQ(nv_fermi_pstate_get_active(P, &active), 0);
+  CHECK_EQ(active, 3);
+  CHECK_EQ(forbidden_reg_hits, 0);
+
+  /* Restore on remove/suspend brings back boot P7 (405/324 MHz, VID 1) */
+  nv_fermi_clk_restore(P);
+  nv_fermi_volt_restore(P);
+  CHECK(!P->clk_modified);
+  CHECK(!P->volt_gpio_modified);
+  CHECK_EQ(nv_hal_read_clock(P, &core_khz, &mem_khz), 0);
+  CHECK_EQ(core_khz, 405000);
+  CHECK_EQ(mem_khz, 324000);
+  CHECK_EQ(mmio_peek(0x137250) & 0x80000000u, 0x80000000u);
+  CHECK_EQ(nv_fermi_volt_get(P), 1);
+
+  /* PLL lock timeout -> rollback + hw_fault latched */
+  pll_sim_auto_lock = 0;
+  CHECK_EQ(nv_fermi_pstate_set(P, 15), -ETIMEDOUT);
+  CHECK(P->hw_fault);
+  CHECK_EQ(nv_fermi_pstate_set(P, 7), -EHWPOISON);
+  pll_sim_auto_lock = 1;
+
+  /* Forbidden register guard: HAL blocks 0x132020 before touching BAR0 */
+  P->hw_fault = false;
+  P->mmio_fault = false;
+  (void)nv_rd32(P, 0x132020u);
+  CHECK(P->hw_fault);
+  CHECK_EQ(forbidden_reg_hits, 0);
+  gpio_bank0_od_mask = 0;
+  ptherm_sim_require_didt = 0;
+}
+
 int main(void) {
   test_perf_parse();
   test_volt_tables();
@@ -1156,6 +1444,7 @@ int main(void) {
   test_fan_pwm_and_rollback();
   test_ppwr_busyness();
   test_voltage_set_and_rollback();
+  test_pstate_switch_and_invariants();
   teardown_board();
   free(fake_regs);
   fake_regs = NULL;

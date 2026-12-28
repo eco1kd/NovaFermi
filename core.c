@@ -49,12 +49,24 @@ MODULE_PARM_DESC(hw_write_enable,
 		 "with 1. It does not gate the read-support writes (fuse "
 		 "window, sensor setup, I2C)");
 
+/* Memory reclock gate.  Retuning MCLK without putting DDR3 into self-refresh
+ * (Falcon fexec) and pausing PDISP ISO corrupts an active framebuffer, so
+ * P-state switches leave MCLK on its boot frequency unless this is set. */
+static bool nv_fermi_mem_reclock_enable;
+module_param_named(mem_reclock_enable, nv_fermi_mem_reclock_enable, bool, 0444);
+MODULE_PARM_DESC(mem_reclock_enable,
+		 "Allow P-state switches to retune the memory clock (default 0: "
+		 "MCLK stays on the boot frequency; experimental, can cause screen "
+		 "artifacts until DDR3 self-refresh / ISO pause are implemented)");
+
 /* Single teardown path: unmaps what was mapped, releases BAR0's region and
  * disables the device.  Safe to call with a partially set-up device. */
 static void nv_fermi_release(struct nv_fermi_priv *priv)
 {
 	struct pci_dev *pdev = priv->pdev;
 
+	/* Restore clocks BEFORE voltage so we never undervolt high clocks. */
+	nv_fermi_clk_restore(priv);
 	nv_fermi_volt_restore(priv);
 	nv_fermi_fan_restore(priv);
 	nv_fermi_i2c_fini(priv);
@@ -103,6 +115,10 @@ static int nv_fermi_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	 * nv_rd32()/nv_wr32() have no direct-ioread fallback. */
 	nv_fermi_hw_init(priv);
 	priv->hw_write_enable = nv_fermi_hw_write_enable;
+	priv->mem_reclock_enable = nv_fermi_mem_reclock_enable;
+	if (!priv->mem_reclock_enable)
+		pr_warn(DRV_NAME ": mem_reclock_enable=0: MCLK stays on the boot "
+			"frequency until DDR3 self-refresh / ISO pause are implemented\n");
 	pci_set_drvdata(pdev, priv);
 
 	ret = pci_enable_device(pdev);
@@ -167,6 +183,7 @@ static int nv_fermi_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	 * Thermal sensor is initialized before voltage so vmap mode 1 entries
 	 * (temperature-dependent) can read the sensor during probe. */
 	(void)nv_fermi_parse_perf(priv);
+	(void)nv_fermi_clk_init(priv);
 	nv_fermi_log_clocks(priv);
 	if (nv_fermi_therm_init(priv))
 		pr_info(DRV_NAME ": thermal monitor unavailable; reported as such\n");
@@ -230,6 +247,8 @@ static int nv_fermi_suspend_dev(struct device *dev)
 
 	if (!priv)
 		return 0;
+	/* Restore clocks BEFORE voltage so we never undervolt high clocks. */
+	nv_fermi_clk_restore(priv);
 	nv_fermi_volt_restore(priv);
 	nv_fermi_fan_restore(priv);
 	pci_save_state(priv->pdev);

@@ -40,6 +40,7 @@ static inline unsigned long msecs_to_jiffies(unsigned int ms) { return (unsigned
 #define pr_info_ratelimited(fmt, ...) fprintf(stderr, fmt, ##__VA_ARGS__)
 #define pr_warn_ratelimited(fmt, ...) fprintf(stderr, fmt, ##__VA_ARGS__)
 #define pr_err_ratelimited(fmt, ...) fprintf(stderr, fmt, ##__VA_ARGS__)
+#define pr_warn_once(fmt, ...) do { static int _once; if (!_once) { _once = 1; fprintf(stderr, fmt, ##__VA_ARGS__); } } while (0)
 static inline int scnprintf(char *buf, size_t size, const char *fmt, ...) {
   va_list ap; int r;
   va_start(ap, fmt);

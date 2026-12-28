@@ -118,6 +118,13 @@ for at most 2 ms (`NV_CLK_PLL_LOCK_TIMEOUT_US`) and then flagged as
   path and are not gated by it.
 * `hw_write_enable` defaults to 0 (`-EPERM`); with the gate open the write
   calls still return `-EOPNOTSUPP` because no callback exists.
+* `mem_reclock_enable` defaults to 0: P-state switches (Phase 4b) change the
+  voltage and the core clock only; MCLK and the memory PLL/mux registers
+  (`0x132000`, `0x1373f0`, ...) are not touched, and a direct memory
+  `set_clock` returns `-EOPNOTSUPP`.  Retuning MCLK without DDR3 self-refresh
+  (Falcon fexec) and the PDISP ISO pause causes screen artifacts.  With
+  `mem_reclock_enable=1` the full `VOLT -> CORE -> MEM` / `MEM -> CORE -> VOLT`
+  order is used (experimental).
 * Suspend: save state, D3hot.  Resume: D0, restore state, re-validate
   `NV_PMC_BOOT_0` (0xffffffff or non-GF108 latches `resume_boot0`), re-init
   the sensor, re-read voltage and clocks.

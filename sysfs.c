@@ -200,6 +200,47 @@ static ssize_t pstate_table_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(pstate_table);
 
+static ssize_t pstate_target_show(struct device *dev,
+                                  struct device_attribute *attr __maybe_unused,
+                                  char *buf) {
+  struct nv_fermi_priv *priv = nv_mon_priv(dev);
+  u8 active = 0;
+  int ret;
+
+  if (!priv)
+    return -ENODEV;
+  mutex_lock(&priv->mon_lock);
+  ret = nv_fermi_pstate_get_active(priv, &active);
+  mutex_unlock(&priv->mon_lock);
+  if (ret)
+    return sysfs_emit(buf, "unknown\n");
+  return sysfs_emit(buf, "%u\n", active);
+}
+
+static ssize_t pstate_target_store(struct device *dev,
+                                   struct device_attribute *attr __maybe_unused,
+                                   const char *buf, size_t count) {
+  struct nv_fermi_priv *priv = nv_mon_priv(dev);
+  unsigned int id = 0;
+  int ret;
+
+  if (!priv)
+    return -ENODEV;
+  ret = kstrtouint(buf, 10, &id);
+  if (ret)
+    return ret;
+  if (id > 0xffu)
+    return -EINVAL;
+
+  mutex_lock(&priv->mon_lock);
+  ret = nv_fermi_pstate_set(priv, (u8)id);
+  mutex_unlock(&priv->mon_lock);
+  if (ret)
+    return ret;
+  return (ssize_t)count;
+}
+static DEVICE_ATTR_RW(pstate_target);
+
 /* ---- voltage -------------------------------------------------------- */
 
 static ssize_t voltage_show(struct device *dev,
@@ -577,13 +618,13 @@ static DEVICE_ATTR_RO(hw_write_enable);
 
 static struct attribute *nv_fermi_attrs[] = {
     &dev_attr_clocks.attr,           &dev_attr_clock_status.attr,
-    &dev_attr_pstate_table.attr,     &dev_attr_voltage.attr,
-    &dev_attr_voltage_target_uv.attr,&dev_attr_voltage_table.attr,
-    &dev_attr_voltage_caps.attr,     &dev_attr_temp_c.attr,
-    &dev_attr_thermal_status.attr,   &dev_attr_fan_table.attr,
-    &dev_attr_fan_duty_percent.attr, &dev_attr_gpu_busy_percent.attr,
-    &dev_attr_gpu_busy_detail.attr,  &dev_attr_hw_fault.attr,
-    &dev_attr_hw_write_enable.attr,
+    &dev_attr_pstate_table.attr,     &dev_attr_pstate_target.attr,
+    &dev_attr_voltage.attr,          &dev_attr_voltage_target_uv.attr,
+    &dev_attr_voltage_table.attr,    &dev_attr_voltage_caps.attr,
+    &dev_attr_temp_c.attr,           &dev_attr_thermal_status.attr,
+    &dev_attr_fan_table.attr,        &dev_attr_fan_duty_percent.attr,
+    &dev_attr_gpu_busy_percent.attr, &dev_attr_gpu_busy_detail.attr,
+    &dev_attr_hw_fault.attr,         &dev_attr_hw_write_enable.attr,
     NULL,
 };
 

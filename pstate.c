@@ -254,3 +254,126 @@ const struct nv_pstate *nv_fermi_pstate_find(struct nv_fermi_priv *priv,
                         best->freq[NV_CLK_CORE], best->pcie_code);
   return best;
 }
+
+static bool nv_khz_close(u32 a, u32 b) {
+  u32 diff = a > b ? (a - b) : (b - a);
+  u32 tol = b / 20u; /* +/- 5% tolerance */
+
+  if (tol < 5000u)
+    tol = 5000u;
+  return diff <= tol;
+}
+
+static int nv_fermi_pstate_mem_enabled(struct nv_fermi_priv *priv) {
+  return priv->mem_reclock_enable;
+}
+
+/* Match current live core & memory clocks against parsed VBIOS P-states.
+ * With mem_reclock_enable=0 the memory clock never changes, so only the core
+ * clock identifies the P-state. */
+int nv_fermi_pstate_get_active(struct nv_fermi_priv *priv, u8 *out_id) {
+  u32 cur_core = 0, cur_mem = 0;
+  int i, ret;
+
+  if (!priv || !out_id)
+    return -EINVAL;
+  ret = nv_hal_read_clock(priv, &cur_core, &cur_mem);
+  if (ret)
+    return ret;
+
+  for (i = 0; i < priv->pstate_count; i++) {
+    const struct nv_pstate *p = &priv->pstates[i];
+    u32 target_core = p->freq[NV_CLK_CORE] / 2u;
+    u32 target_mem = p->freq[NV_CLK_MEMORY];
+
+    if (target_core && !nv_khz_close(cur_core, target_core))
+      continue;
+    if (nv_fermi_pstate_mem_enabled(priv) && target_mem &&
+        !nv_khz_close(cur_mem, target_mem))
+      continue;
+    *out_id = p->pstate;
+    return 0;
+  }
+  return -ENOENT;
+}
+
+/* Switch to a VBIOS-defined P-state behind hw_write_enable=1.
+ * Strict ordering invariants:
+ *   - Rising  (target > current): voltage UP first (udelay(195)), then clocks.
+ *   - Falling (target < current): clocks DOWN first, then voltage DOWN.
+ *   - Memory clock (MCLK) transitions stay wrapped inside core/XBAR transitions.
+ *   - MCLK is only touched when mem_reclock_enable=1: until DDR3 self-refresh
+ *     (Falcon fexec) and the PDISP ISO pause exist, retuning MCLK under an
+ *     active framebuffer produces screen artifacts, so by default MCLK stays on
+ *     its boot frequency.
+ *   - Display hub clocks (hubk01/06/07) are never modified. */
+int nv_fermi_pstate_set(struct nv_fermi_priv *priv, u8 pstate_id) {
+  const struct nv_pstate *ps;
+  u32 cur_core = 0, cur_mem = 0;
+  u32 target_core, target_mem;
+  bool rising, mem = false;
+  int ret;
+
+  if (!priv)
+    return -EINVAL;
+  ret = nv_hal_write_gate(priv, "set_pstate");
+  if (ret)
+    return ret;
+
+  ps = nv_fermi_pstate_find(priv, pstate_id);
+  if (!ps)
+    return -EINVAL;
+
+  mem = nv_fermi_pstate_mem_enabled(priv);
+  target_core = ps->freq[NV_CLK_CORE] / 2u;
+  target_mem = ps->freq[NV_CLK_MEMORY];
+  if (!target_core || (mem && !target_mem))
+    return -EINVAL;
+
+  if (!mem)
+    pr_warn_once(DRV_NAME ": mem_reclock_enable=0: MCLK stays at its boot "
+                          "frequency until DDR3 self-refresh / ISO pause are "
+                          "implemented\n");
+
+  ret = nv_hal_read_clock(priv, &cur_core, &cur_mem);
+  if (ret)
+    return ret;
+
+  rising = (target_core > cur_core) || (mem && target_mem > cur_mem);
+
+  if (rising) {
+    /* 1. Raise voltage FIRST (with udelay(195) settle + readback). */
+    if (ps->uv_valid && priv->volt_gpio_writable) {
+      ret = nv_hal_set_voltage(priv, ps->uv);
+      if (ret)
+        return ret;
+    }
+    /* 2. Raise core/GPC before MCLK. */
+    ret = nv_hal_set_clock(priv, NV_CLK_CORE, target_core, NULL);
+    if (ret)
+      return ret;
+    if (mem) {
+      ret = nv_hal_set_clock(priv, NV_CLK_MEMORY, target_mem, NULL);
+      if (ret)
+        return ret;
+    }
+  } else {
+    /* 1. Lower MCLK then core/GPC FIRST. */
+    if (mem) {
+      ret = nv_hal_set_clock(priv, NV_CLK_MEMORY, target_mem, NULL);
+      if (ret)
+        return ret;
+    }
+    ret = nv_hal_set_clock(priv, NV_CLK_CORE, target_core, NULL);
+    if (ret)
+      return ret;
+    /* 2. Lower voltage ONLY after clocks succeeded. */
+    if (ps->uv_valid && priv->volt_gpio_writable) {
+      ret = nv_hal_set_voltage(priv, ps->uv);
+      if (ret)
+        return ret;
+    }
+  }
+
+  return 0;
+}

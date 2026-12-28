@@ -477,6 +477,30 @@ struct nv_fermi_priv {
 	struct nv_pstate pstates[NV_MAX_PSTATES];
 	int pstate_count;
 
+	/* Phase 4b: boot clock register snapshot for rollback/restore */
+	bool clk_saved;
+	bool clk_modified;
+	u32 clk_saved_ssel;
+	u32 clk_saved_core_pll_ctrl;
+	u32 clk_saved_core_pll_coef;
+	u32 clk_saved_core_rsrc;
+	u32 clk_saved_core_rdiv;
+	u32 clk_saved_core_dsrc;
+	u32 clk_saved_core_ddiv;
+	u32 clk_saved_core_mdiv;
+	u32 clk_saved_mem_sel;
+	u32 clk_saved_mem_mux;
+	u32 clk_saved_mem_src;
+	u32 clk_saved_mem_div;
+	u32 clk_saved_mpll_rsrc;
+	u32 clk_saved_mpll_rdiv;
+	u32 clk_saved_mpll_ctrl;
+	u32 clk_saved_mpll_coef;
+	u32 clk_saved_sppll0_ctrl;
+	u32 clk_saved_sppll0_coef;
+	u32 clk_saved_sppll1_ctrl;
+	u32 clk_saved_sppll1_coef;
+
 	/* Phase 4 (1.0.2): decoded VBIOS voltage tables */
 	struct nv_vmap_table vmap;
 	struct nv_volt_table volt_table;
@@ -547,6 +571,9 @@ struct nv_fermi_priv {
 	 * default.  The value is the boot default copied from the module
 	 * parameter; 1.0.2 has no write implementation behind it. */
 	bool hw_write_enable;
+	/* Phase 4b: allow MCLK retuning in P-state switches (default off until
+	 * DDR3 self-refresh + PDISP ISO pause exist). */
+	bool mem_reclock_enable;
 };
 
 /* Record a critical hardware fault; the first fault wins.  The safe state is
@@ -560,6 +587,13 @@ static inline void nv_fermi_hw_fault_set(struct nv_fermi_priv *priv,
 	}
 	priv->hw_fault = true;
 	priv->hw_write_enable = false;
+}
+
+/* True when reg is a GF108 (0xC1) forbidden register (causes PRIVRING fault). */
+static inline bool nv_gf108_reg_forbidden(u32 reg) {
+	return reg == 0x10fe20u || reg == 0x10fe24u ||
+	       reg == 0x132020u || reg == 0x132024u ||
+	       (reg >= 0x10f918u && reg <= 0x10f96cu);
 }
 
 /* True when [reg, reg + 4) lies completely inside the mapped BAR0. */
@@ -697,13 +731,19 @@ int nv_hal_set_fan(struct nv_fermi_priv *priv, int percent);
 int nv_hal_readback(struct nv_fermi_priv *priv, u32 reg, u32 mask, u32 expect,
 		    u32 *actual);
 
-/* pstate.c - PERF/PSTATE table parser (read-only) */
+/* pstate.c - PERF/PSTATE table parser and gated P-state switching */
 int nv_fermi_parse_perf(struct nv_fermi_priv *priv);
 const char *nv_fermi_clk_domain_name(int dom);
 const struct nv_pstate *nv_fermi_pstate_find(struct nv_fermi_priv *priv,
 					     u8 id);
+int nv_fermi_pstate_get_active(struct nv_fermi_priv *priv, u8 *out_id);
+int nv_fermi_pstate_set(struct nv_fermi_priv *priv, u8 pstate_id);
 
-/* clk.c - clock monitor (read-only) */
+/* clk.c - clock monitor and gated GF108 clock switching */
+int nv_fermi_clk_init(struct nv_fermi_priv *priv);
+void nv_fermi_clk_restore(struct nv_fermi_priv *priv);
+int nv_fermi_clk_set(struct nv_fermi_priv *priv, int dom, u32 target_khz,
+		     u32 *actual_khz);
 void nv_fermi_log_clocks(struct nv_fermi_priv *priv);
 u32 nv_fermi_clk_core_khz(struct nv_fermi_priv *priv);
 u32 nv_fermi_clk_mem_khz(struct nv_fermi_priv *priv);

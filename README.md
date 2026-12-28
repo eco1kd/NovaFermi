@@ -11,7 +11,7 @@ It is a **monitor release**: no clock, voltage, fan or P-state is changed.
 | Supported ids | `10de:0de1` GT 430 (GF108), `10de:0f00` GT 630 / GF108 |
 | Changes operating state | no (no clock / voltage / fan / P-state write) |
 | MMIO writes | only read-support writes - see below |
-| sysfs | 15 attributes (13 read-only `0444`, plus `fan_duty_percent` & `voltage_target_uv` `0644` gated by `hw_write_enable=1`) |
+| sysfs | 16 attributes (13 read-only `0444`, plus `pstate_target`, `fan_duty_percent` & `voltage_target_uv` `0644` gated by `hw_write_enable=1`) |
 | Host tests | `WERROR=1 sh tests/run_host_tests.sh` - pass |
 | Real hardware | **verified** on physical GT 430 (`10de:0de1`, GF108, Linux 7.3 — all 11 sysfs attributes validated) |
 
@@ -200,6 +200,7 @@ register.  Reads are serialized by `priv->mon_lock`.
 | `clocks` | live core/GPC/memory clocks, crystal, SPPLLs, memory clock source, `pll_lock_timeout` |
 | `clock_status` | full clock monitor output: per-engine path/source/PLL enable/lock/divider and the memory clock path |
 | `pstate_table` | decoded PERF table with resolved uV range |
+| `pstate_target` | (`0644`) active VBIOS P-state ID (or `unknown`); writes require `hw_write_enable=1` and enforce voltage/clock ordering, `ENB_LCKDET=0`, and two-step MCLK |
 | `voltage` | current VID lines and the commanded voltage (`writable: yes/no`) |
 | `voltage_target_uv` | (`0644`) current/target core voltage in uV; writes require `hw_write_enable=1`, exact VBIOS table match, `udelay(195)` settle, and readback |
 | `voltage_table` | decoded VBIOS voltage table and vmap |
@@ -284,6 +285,11 @@ hw_write_enable=0     (0444) write gate for state-changing operations,
                              default closed.  1.0.2 has no write path behind
                              it: even with 1 the calls return -EOPNOTSUPP.
                              Does NOT gate the read-support writes in 1.1.
+mem_reclock_enable=0  (0444) allow P-state switches to retune MCLK.  Default 0:
+                             voltage and core clock switch, MCLK stays on its
+                             boot frequency (no screen artifacts) until DDR3
+                             self-refresh / PDISP ISO pause exist.  1 is
+                             experimental.
 therm_sensor_enable=1 (0444) allow the thermal sensor setup writes
                              (0x020008/0x02000c).  0 skips them; the fuse
                              window read of 0x1a8 still happens.
@@ -383,16 +389,15 @@ the I2C pad/latch, re-init the thermal sensor, re-read voltage and clocks.
   `0xC0000` shadow, and `pci_map_rom()` as fallbacks. See
   [docs/HARDWARE_GT430.md](docs/HARDWARE_GT430.md) for full logs and tables.
 
-* **Phase 4b (in progress)**: gated PWM fan control (`nv_hw_ops.set_fan` /
-  `fan_duty_percent` `0644`, requires `hw_write_enable=1`, clamps below
-  VBIOS `min_duty`, waits up to 2 ms for bit 31 clear, verifies readback,
-  rolls back + latches `hw_fault` on error, restores boot registers on
-  suspend/remove), gated GPIO VID voltage control (`nv_hw_ops.set_voltage` /
-  `voltage_target_uv` `0644`, requires `hw_write_enable=1`, exact VBIOS
-  table point only, atomic per-bank `nv_mask32`, `udelay(195)` VRM settle,
-  sense readback + rollback + `hw_fault`, restore on suspend/remove), and
-  PPWR hardware busyness counters (`pmu.c`: `0x10a504..0x10a54c`,
-  `gpu_busy_percent`, `gpu_busy_detail`).
+* **Phase 4b (complete)**: gated PWM fan control (`nv_hw_ops.set_fan` /
+  `fan_duty_percent` `0644`), gated GPIO VID voltage control
+  (`nv_hw_ops.set_voltage` / `voltage_target_uv` `0644`, `udelay(195)` settle,
+  open-drain dir/out readback), gated P-state & clock switching
+  (`nv_hw_ops.set_clock` / `pstate_target` `0644`, strict voltage-before-rise /
+  clocks-before-fall ordering, `ENB_LCKDET=0`, two-step MCLK, GF108 forbidden
+  register guard, boot restore on suspend/remove), and PPWR hardware busyness
+  counters (`pmu.c`: `0x10a504..0x10a54c`, `gpu_busy_percent`,
+  `gpu_busy_detail`).
 
 ## 11. Build, install, test
 

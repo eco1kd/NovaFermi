@@ -30,10 +30,10 @@ Current version: **1.0.2** (`main`, Phase 4a — read-only monitor layer for NVI
 
 - [x] Implement thermal-aware fan PWM control (`nv_hw_ops.set_fan`, `fan_duty_percent` `0644` behind `hw_write_enable=1`, `min_duty` clamp, 2 ms bit-31 poll, readback, rollback + `hw_fault`, restore on suspend/remove).
 - [x] Implement PPWR hardware busyness counters (`pmu.c`, 5-slot `0x10a504..0x10a54c`, 31-bit wrap-around deltas, `gpu_busy_percent`, `gpu_busy_detail`).
-- [ ] Parse BIT `'C'` PLL limits table and BIT `'M'` RAMCFG/DDR3 timing table from GT 430 VBIOS.
-- [ ] Implement safe core/GPC clock switching via `nv_hw_ops.set_clock` with bounded PLL lock wait, readback verification, and rollback.
-- [x] Implement safe voltage switching (GPIO VID) via `nv_hw_ops.set_voltage` and `voltage_target_uv` (`0644` behind `hw_write_enable=1`, exact VBIOS table points only, `udelay(195)` settle, readback, rollback + `hw_fault`, restore on suspend/remove).
-- [ ] Implement safe two-step DDR3 memory clock switching after RAM/timing compatibility verification.
+- [x] Implement safe voltage switching (GPIO VID) via `nv_hw_ops.set_voltage` and `voltage_target_uv` (`0644` behind `hw_write_enable=1`, exact VBIOS table points only, `udelay(195)` settle, open-drain dir/out readback, rollback + `hw_fault`, restore on suspend/remove).
+- [x] Implement safe core/GPC & two-step DDR3 memory clock switching and VBIOS P-state switching (`nv_hw_ops.set_clock`, `pstate_target` `0644`, strict rise/fall voltage-clock ordering, `ENB_LCKDET=0`, GF108 forbidden-register guard, boot restore on suspend/remove). MCLK retuning is gated by `mem_reclock_enable` (default 0).
+- [ ] DDR3 self-refresh (Falcon fexec `0x10f090`/`0x10f210`) + PDISP ISO pause (`0x611200`) so `mem_reclock_enable` can become the default.
+- [ ] Validate Phase 4b (`fan_duty_percent`, `voltage_target_uv`, `pstate_target`, `gpu_busy_percent`) on physical GT 430 with `hw_write_enable=1`.
 
 ## Planned — Phase 5 (Governor & Display)
 - [ ] Dynamic P-state / thermal governor (load & temperature-driven transitions with thermal throttling).

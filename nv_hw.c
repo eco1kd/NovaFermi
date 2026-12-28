@@ -33,7 +33,7 @@
 /* ---- GF108 implementation behind the operation table --------------- */
 
 static u32 nv_hw_gf108_read32(struct nv_fermi_priv *priv, u32 reg) {
-  if (!nv_bar0_range_ok(priv, reg)) {
+  if (nv_gf108_reg_forbidden(reg) || !nv_bar0_range_ok(priv, reg)) {
     nv_bar0_bad_access(priv, reg, "hal-read");
     return 0;
   }
@@ -42,7 +42,7 @@ static u32 nv_hw_gf108_read32(struct nv_fermi_priv *priv, u32 reg) {
 
 static void nv_hw_gf108_write32(struct nv_fermi_priv *priv, u32 reg,
                                 u32 val) {
-  if (!nv_bar0_range_ok(priv, reg)) {
+  if (nv_gf108_reg_forbidden(reg) || !nv_bar0_range_ok(priv, reg)) {
     nv_bar0_bad_access(priv, reg, "hal-write");
     return;
   }
@@ -53,7 +53,7 @@ static void nv_hw_gf108_mask32(struct nv_fermi_priv *priv, u32 reg, u32 mask,
                                u32 val) {
   u32 tmp;
 
-  if (!nv_bar0_range_ok(priv, reg)) {
+  if (nv_gf108_reg_forbidden(reg) || !nv_bar0_range_ok(priv, reg)) {
     nv_bar0_bad_access(priv, reg, "hal-mask-write");
     return;
   }
@@ -112,6 +112,11 @@ static int nv_hw_gf108_thermal_status(struct nv_fermi_priv *priv,
   return nv_fermi_therm_status(priv, out);
 }
 
+static int nv_hw_gf108_set_clock(struct nv_fermi_priv *priv, int dom,
+                                 u32 target_khz, u32 *actual_khz) {
+  return nv_fermi_clk_set(priv, dom, target_khz, actual_khz);
+}
+
 static int nv_hw_gf108_set_voltage(struct nv_fermi_priv *priv, u32 uv) {
   return nv_fermi_voltage_set_uv(priv, uv);
 }
@@ -133,9 +138,8 @@ static const struct nv_hw_ops nv_hw_gf108_ops = {
     .voltage_capabilities = nv_hw_gf108_voltage_capabilities,
     .read_temperature = nv_hw_gf108_read_temperature,
     .thermal_status = nv_hw_gf108_thermal_status,
-    /* Phase 4b: set_voltage and set_fan implemented behind hw_write_enable=1;
-     * set_clock remains NULL until the next Phase 4b milestone. */
-    .set_clock = NULL,
+    /* Phase 4b: set_clock, set_voltage, and set_fan behind hw_write_enable=1 */
+    .set_clock = nv_hw_gf108_set_clock,
     .set_voltage = nv_hw_gf108_set_voltage,
     .set_fan = nv_hw_gf108_set_fan,
 };
