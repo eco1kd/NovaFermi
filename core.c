@@ -55,6 +55,7 @@ static void nv_fermi_release(struct nv_fermi_priv *priv)
 {
 	struct pci_dev *pdev = priv->pdev;
 
+	nv_fermi_volt_restore(priv);
 	nv_fermi_fan_restore(priv);
 	nv_fermi_i2c_fini(priv);
 	kfree(priv->vbios);
@@ -229,6 +230,7 @@ static int nv_fermi_suspend_dev(struct device *dev)
 
 	if (!priv)
 		return 0;
+	nv_fermi_volt_restore(priv);
 	nv_fermi_fan_restore(priv);
 	pci_save_state(priv->pdev);
 	return pci_set_power_state(priv->pdev, PCI_D3hot);

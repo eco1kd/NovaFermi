@@ -22,11 +22,19 @@
  * write - 1.0.2 only observes.  The HAL operation table has no
  * set_voltage callback, and the write gate is closed by default.
  */
+#include <linux/delay.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/string.h>
 
 #include "nv_fermi_drv.h"
+
+/* GF108 VRM settling delay after GPIO VID changes (AGENTS.md invariant). */
+#define NV_VOLT_VID_SETTLE_US 195u
+
+static const u32 nv_volt_gpio_bank_regs[4] = {
+    0x00e104u, 0x00e108u, 0x00e280u, 0x00e284u,
+};
 
 /* Speedo fuse (Nouveau: gf100_fuse_read(), fuse 0x1cc).  The generic fuse
  * read lives in therm.c and is shared with the temperature-enable fuse. */
@@ -60,6 +68,12 @@ int nv_fermi_volt_init(struct nv_fermi_priv *priv) {
 
   priv->vid_mask = 0;
   priv->volt_ready = false;
+  priv->volt_gpio_writable = false;
+  priv->volt_gpio_modified = false;
+  priv->volt_saved_bank_mask = 0;
+  memset(priv->volt_saved_bank_val, 0, sizeof(priv->volt_saved_bank_val));
+  memset(priv->volt_vid_bank_bits, 0, sizeof(priv->volt_vid_bank_bits));
+  priv->volt_saved_vid = -1;
   priv->volt_is_pwm = false;
   priv->pwm_divs = 0;
   priv->volt_tables_parsed = false;
@@ -189,13 +203,74 @@ int nv_fermi_volt_init(struct nv_fermi_priv *priv) {
     }
   }
 
+  /* Snapshot GPIO VID bank registers for safe rollback/restore and validate
+   * unambiguous uV -> VID mapping so set_voltage() can be enabled behind
+   * hw_write_enable=1. */
+  if (priv->volt_ready && !priv->volt_is_pwm && priv->volt_table.present &&
+      priv->volt_table.type == NV_VOLT_TYPE_GPIO && priv->vid_mask) {
+    const struct nv_volt_table *t = &priv->volt_table;
+    bool ok = true;
+    int j;
+
+    /* Reject ambiguous duplicate uV entries or out-of-mask VIDs. */
+    for (i = 0; i < t->entry_count && ok; i++) {
+      if (t->entries[i].vid > priv->vid_mask ||
+          t->entries[i].uv < t->min_uv || t->entries[i].uv > t->max_uv) {
+        ok = false;
+        break;
+      }
+      for (j = i + 1; j < t->entry_count; j++) {
+        if (t->entries[i].uv == t->entries[j].uv &&
+            t->entries[i].vid != t->entries[j].vid) {
+          ok = false;
+          break;
+        }
+      }
+    }
+
+    for (i = 0; i < 8 && ok; i++) {
+      const struct nv_gpio_entry *g;
+      u32 reg = 0, shift = 0;
+      int bank = 0;
+
+      if (!(priv->vid_mask & (1u << i)))
+        continue;
+      g = nv_fermi_gpio_find(priv, nv_vid_funcs[i]);
+      if (!g || nv_fermi_gpio_location(g->line, &reg, &shift, &bank) ||
+          !nv_bar0_range_ok(priv, reg)) {
+        ok = false;
+        break;
+      }
+      priv->volt_saved_bank_mask |= (u8)(1u << bank);
+      priv->volt_vid_bank_bits[bank] |= (0x03u << shift);
+    }
+
+    if (ok && priv->volt_saved_bank_mask) {
+      int b;
+
+      nv_fermi_gpio_lock(priv);
+      for (b = 0; b < 4; b++) {
+        if (priv->volt_saved_bank_mask & (1u << b))
+          priv->volt_saved_bank_val[b] =
+              nv_rd32(priv, nv_volt_gpio_bank_regs[b]);
+      }
+      nv_fermi_gpio_unlock(priv);
+      if (!priv->mmio_fault) {
+        priv->volt_saved_vid = nv_fermi_volt_get(priv);
+        priv->volt_gpio_writable = true;
+      }
+    }
+  }
+
   pr_info(DRV_NAME ": voltage: GPIO mapping %s, PWM config %s, "
-                   "P-state voltages %s (monitor only, no voltage writes)\n",
+                   "P-state voltages %s, VID write %s\n",
           caps.gpio_understood ? "understood" : "unavailable",
           priv->volt_is_pwm ? "understood"
                             : (caps.pwm_understood ? "parsed (not driven)"
                                                    : "unavailable"),
-          caps.representable ? "representable" : "not fully representable");
+          caps.representable ? "representable" : "not fully representable",
+          priv->volt_gpio_writable ? "ready (gated by hw_write_enable=1)"
+                                   : "unavailable");
 
   if (!priv->volt_ready) {
     int err = caps.error ? caps.error : -EOPNOTSUPP;
@@ -316,5 +391,148 @@ int nv_fermi_voltage_get_uv(struct nv_fermi_priv *priv, u32 *out_uv) {
   if (ret)
     return ret;
   *out_uv = uv;
+  return 0;
+}
+
+static void nv_fermi_volt_rollback_hw(struct nv_fermi_priv *priv) {
+  int b;
+
+  if (!priv || !priv->volt_saved_bank_mask)
+    return;
+
+  nv_fermi_gpio_lock(priv);
+  for (b = 0; b < 4; b++) {
+    if (!(priv->volt_saved_bank_mask & (1u << b)))
+      continue;
+    if (!nv_bar0_range_ok(priv, nv_volt_gpio_bank_regs[b]))
+      continue;
+    nv_mask32(priv, nv_volt_gpio_bank_regs[b], priv->volt_vid_bank_bits[b],
+              priv->volt_saved_bank_val[b]);
+  }
+  nv_fermi_gpio_unlock(priv);
+  udelay(NV_VOLT_VID_SETTLE_US);
+}
+
+/* Restore boot GPIO VID registers on driver remove or suspend when the
+ * driver modified voltage state. */
+void nv_fermi_volt_restore(struct nv_fermi_priv *priv) {
+  if (!priv || !priv->volt_gpio_writable || !priv->volt_gpio_modified)
+    return;
+  nv_fermi_volt_rollback_hw(priv);
+  priv->volt_gpio_modified = false;
+  pr_info(DRV_NAME ": voltage: restored boot GPIO VID registers\n");
+}
+
+/* Program GPIO VID lines for target_uv. Must be called via nv_hal_set_voltage()
+ * which enforces hw_write_enable=1 and checks hw_fault.
+ * Only exact uV entries present in the VBIOS voltage table are accepted. */
+int nv_fermi_voltage_set_uv(struct nv_fermi_priv *priv, u32 target_uv) {
+  const struct nv_volt_table *t;
+  u32 bank_mask[4] = {0, 0, 0, 0};
+  u32 bank_val[4] = {0, 0, 0, 0};
+  u32 rb_mask[4] = {0, 0, 0, 0};
+  u32 rb_exp[4] = {0, 0, 0, 0};
+  u8 target_vid = 0;
+  int i, b, ret;
+
+  if (!priv)
+    return -EINVAL;
+  if (!priv->volt_ready || priv->volt_is_pwm || !priv->volt_gpio_writable)
+    return -EOPNOTSUPP;
+
+  t = &priv->volt_table;
+  if (target_uv < t->min_uv || target_uv > t->max_uv)
+    return -EINVAL;
+  if (nv_fermi_volt_table_lookup_vid(priv, target_uv, &target_vid) != 0)
+    return -EINVAL;
+  if (target_vid > priv->vid_mask)
+    return -EINVAL;
+
+  for (i = 0; i < 8; i++) {
+    const struct nv_gpio_entry *g;
+    u32 reg = 0, shift = 0, data, exp_level;
+    int bank = 0, state;
+    bool dir, out;
+
+    if (!(priv->vid_mask & (1u << i)))
+      continue;
+    g = nv_fermi_gpio_find(priv, nv_vid_funcs[i]);
+    if (!g || nv_fermi_gpio_location(g->line, &reg, &shift, &bank))
+      return -EOPNOTSUPP;
+    if (!nv_bar0_range_ok(priv, reg))
+      return -EIO;
+
+    state = !!(target_vid & (1u << i));
+    dir = !!(g->log[state] & 0x02u);
+    out = !!(g->log[state] & 0x01u);
+    if (g->open_drain) {
+      /* Open-drain line (DCB byte 3 bit 0): logical high releases to input/Hi-Z
+       * (dir=1, data=0) so external pull-up holds sense=1; logical low drives
+       * output-low (dir=0, out=0, data=1) to pull sense=0. */
+      if (out) {
+        dir = true;
+        out = false;
+        exp_level = 1;
+      } else {
+        dir = false;
+        out = false;
+        exp_level = 0;
+      }
+    } else {
+      exp_level = dir ? !(g->log[!state] & 0x01u) : out;
+    }
+    /* NV50/GF108 2-bit output nibble: 0=input/Hi-Z, 1=drive low, 3=drive high */
+    data = dir ? 0x00u : (out ? 0x03u : 0x01u);
+
+    bank_mask[bank] |= (0x03u << shift);
+    bank_val[bank] |= (data << shift);
+    if (g->open_drain) {
+      /* For open-drain pins, verify dir/out control bits (external PCB pull-up
+       * can keep the sense bit high even when output-low is latched). */
+      rb_mask[bank] |= (0x03u << shift);
+      rb_exp[bank] |= (data << shift);
+    } else {
+      rb_mask[bank] |= (0x04u << shift);
+      if (exp_level)
+        rb_exp[bank] |= (0x04u << shift);
+    }
+  }
+
+  nv_fermi_gpio_lock(priv);
+  for (b = 0; b < 4; b++) {
+    if (!bank_mask[b])
+      continue;
+    nv_mask32(priv, nv_volt_gpio_bank_regs[b], bank_mask[b], bank_val[b]);
+  }
+  nv_fermi_gpio_unlock(priv);
+
+  if (priv->mmio_fault) {
+    nv_fermi_volt_rollback_hw(priv);
+    nv_fermi_hw_fault_set(priv, "volt_vid_mmio", -EIO, target_vid);
+    return -EIO;
+  }
+
+  /* Mandatory GF108 VRM settling delay after changing GPIO VID lines. */
+  udelay(NV_VOLT_VID_SETTLE_US);
+
+  for (b = 0; b < 4; b++) {
+    u32 rb = 0;
+
+    if (!rb_mask[b])
+      continue;
+    ret = nv_hal_readback(priv, nv_volt_gpio_bank_regs[b], rb_mask[b],
+                          rb_exp[b], &rb);
+    if (ret) {
+      nv_fermi_volt_rollback_hw(priv);
+      nv_fermi_hw_fault_set(priv, "volt_vid_readback", -EIO, target_vid);
+      pr_err_ratelimited(DRV_NAME ": voltage: VID readback mismatch at 0x%06x "
+                         "(got 0x%08x expected 0x%08x mask 0x%08x)\n",
+                         nv_volt_gpio_bank_regs[b], rb & rb_mask[b],
+                         rb_exp[b], rb_mask[b]);
+      return -EIO;
+    }
+  }
+
+  priv->volt_gpio_modified = true;
   return 0;
 }

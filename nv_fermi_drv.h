@@ -129,6 +129,7 @@ struct nv_gpio_entry {
 	u8 func;
 	u8 log[2];
 	u8 param;
+	bool open_drain; /* DCB 4.0/4.1 byte 3 bit 0 (info bit 24) */
 };
 
 /* Bit fields of a BIT (BIOS Information Table) token */
@@ -482,6 +483,12 @@ struct nv_fermi_priv {
 	bool volt_tables_parsed;
 	u8 vid_mask;
 	bool volt_ready;
+	bool volt_gpio_writable;
+	bool volt_gpio_modified;
+	u8 volt_saved_bank_mask;
+	u32 volt_saved_bank_val[4];
+	u32 volt_vid_bank_bits[4];
+	int volt_saved_vid;
 	/* Chip speedo value read from the fuse block (0x1cc); -1 = unknown. */
 	int speedo;
 	/* PWM voltage regulator (voltage table type PWM), read-only view */
@@ -638,6 +645,7 @@ int nv_fermi_bit_find(struct nv_fermi_priv *priv, u8 id,
 int nv_fermi_parse_gpio(struct nv_fermi_priv *priv);
 const struct nv_gpio_entry *nv_fermi_gpio_find(struct nv_fermi_priv *priv,
 					       u8 func);
+int nv_fermi_gpio_location(u8 line, u32 *reg, u32 *shift, int *bank);
 int nv_fermi_gpio_sense(struct nv_fermi_priv *priv, u8 line);
 int nv_fermi_gpio_get(struct nv_fermi_priv *priv, u8 func);
 int nv_fermi_volt_vid_get(struct nv_fermi_priv *priv);
@@ -722,10 +730,12 @@ int nv_fermi_voltage_resolve_pstate(struct nv_fermi_priv *priv,
 int nv_fermi_voltage_capabilities(struct nv_fermi_priv *priv,
 				  struct nv_volt_caps *out);
 
-/* volt.c - voltage monitor (read-only) */
+/* volt.c - voltage monitor and gated GPIO VID control */
 int nv_fermi_volt_init(struct nv_fermi_priv *priv);
+void nv_fermi_volt_restore(struct nv_fermi_priv *priv);
 int nv_fermi_volt_get(struct nv_fermi_priv *priv);
 int nv_fermi_voltage_get_uv(struct nv_fermi_priv *priv, u32 *out_uv);
+int nv_fermi_voltage_set_uv(struct nv_fermi_priv *priv, u32 target_uv);
 int nv_fermi_pwm_volt_get_duty(struct nv_fermi_priv *priv, u32 *duty,
 			       u32 *divs);
 

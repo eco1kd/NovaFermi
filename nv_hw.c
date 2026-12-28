@@ -112,6 +112,10 @@ static int nv_hw_gf108_thermal_status(struct nv_fermi_priv *priv,
   return nv_fermi_therm_status(priv, out);
 }
 
+static int nv_hw_gf108_set_voltage(struct nv_fermi_priv *priv, u32 uv) {
+  return nv_fermi_voltage_set_uv(priv, uv);
+}
+
 static int nv_hw_gf108_set_fan(struct nv_fermi_priv *priv, int percent) {
   return nv_fermi_fan_set_percent(priv, percent);
 }
@@ -129,10 +133,10 @@ static const struct nv_hw_ops nv_hw_gf108_ops = {
     .voltage_capabilities = nv_hw_gf108_voltage_capabilities,
     .read_temperature = nv_hw_gf108_read_temperature,
     .thermal_status = nv_hw_gf108_thermal_status,
-    /* Phase 4b: set_fan implemented behind hw_write_enable=1; clock/voltage
-     * writes remain NULL until later Phase 4b milestones. */
+    /* Phase 4b: set_voltage and set_fan implemented behind hw_write_enable=1;
+     * set_clock remains NULL until the next Phase 4b milestone. */
     .set_clock = NULL,
-    .set_voltage = NULL,
+    .set_voltage = nv_hw_gf108_set_voltage,
     .set_fan = nv_hw_gf108_set_fan,
 };
 

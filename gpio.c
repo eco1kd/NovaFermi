@@ -86,6 +86,7 @@ static int nv_fermi_gpio_decode(const u8 *e, int ver, int entry_len,
 
     out->line = info & 0x0000001f;
     out->func = (info & 0x0000ff00) >> 8;
+    out->open_drain = !!(info & 0x01000000);
     out->log[0] = (info & 0x18000000) >> 27;
     out->log[1] = (info & 0x60000000) >> 29;
     out->param = !!(info & 0x80000000);
@@ -99,6 +100,7 @@ static int nv_fermi_gpio_decode(const u8 *e, int ver, int entry_len,
 
     out->line = info & 0x0000003f;
     out->func = (info & 0x0000ff00) >> 8;
+    out->open_drain = !!(info & 0x01000000);
     out->log[0] = (info1 & 0x30) >> 4;
     out->log[1] = (info1 & 0xc0) >> 6;
     out->param = !!(info & 0x80000000);
@@ -181,9 +183,10 @@ int nv_fermi_parse_gpio(struct nv_fermi_priv *priv) {
     }
 
     pr_info(DRV_NAME ": GPIO[%d]: line=%u func=0x%02x (%s) log=[%u,%u] "
-                     "param=%u (raw %02x %02x %02x %02x)\n",
+                     "param=%u od=%u (raw %02x %02x %02x %02x)\n",
             i, ent.line, ent.func, nv_gpio_func_name(ent.func), ent.log[0],
-            ent.log[1], ent.param, nv_gpio_raw_byte(e, 0, entry_len),
+            ent.log[1], ent.param, ent.open_drain ? 1 : 0,
+            nv_gpio_raw_byte(e, 0, entry_len),
             nv_gpio_raw_byte(e, 1, entry_len),
             nv_gpio_raw_byte(e, 2, entry_len),
             nv_gpio_raw_byte(e, 3, entry_len));
@@ -237,14 +240,21 @@ void nv_fermi_gpio_unlock(struct nv_fermi_priv *priv) {
 }
 
 /* NV50/G94 GPIO lines live in four registers, 4 bits per line:
- * bits 0..1 = direction/value, bit 2 = sensed input level. */
-static int nv50_gpio_location(u8 line, u32 *reg, u32 *shift) {
+ * bits 0..1 = direction/value (0=input/Hi-Z, 1=drive low, 3=drive high),
+ * bit 2 = sensed input level. */
+int nv_fermi_gpio_location(u8 line, u32 *reg, u32 *shift, int *bank) {
   static const u32 regs[4] = {0x00e104, 0x00e108, 0x00e280, 0x00e284};
+  int b;
 
   if (line >= 32)
     return -EINVAL;
-  *reg = regs[line >> 3];
-  *shift = (line & 7) << 2;
+  b = line >> 3;
+  if (reg)
+    *reg = regs[b];
+  if (shift)
+    *shift = (line & 7) << 2;
+  if (bank)
+    *bank = b;
   return 0;
 }
 
@@ -252,7 +262,7 @@ static int nv50_gpio_location(u8 line, u32 *reg, u32 *shift) {
 int nv_fermi_gpio_sense(struct nv_fermi_priv *priv, u8 line) {
   u32 reg, shift;
 
-  if (nv50_gpio_location(line, &reg, &shift))
+  if (nv_fermi_gpio_location(line, &reg, &shift, NULL))
     return -EINVAL;
   return !!(nv_rd32(priv, reg) & (4u << shift));
 }

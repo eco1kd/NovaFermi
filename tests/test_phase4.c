@@ -35,6 +35,12 @@ static int fails;
 static int checks;
 /* 0 = hardware clears PWM bit31 on write; 1 = bit31 stuck; 2 = corrupt duty */
 static int pwm_sim_mode;
+/* When non-zero, GPIO sense bits ignore driven output writes (triggers readback fail). */
+static int gpio_sim_bad_readback;
+/* When non-zero, corrupts dir/out control bits on bank 0 line 5 (OD ctrl readback fail). */
+static int gpio_sim_corrupt_od_ctrl;
+/* Bitmask of GPIO lines 0..7 in bank 0 (0x00e104) with strong external OD pull-up (sense=1). */
+static u32 gpio_bank0_od_mask;
 
 #define CHECK(cond) do { \
   checks++; \
@@ -70,6 +76,35 @@ void nv_test_wr32(void *addr, u32 val) {
       val &= ~0x80000000u; /* simulate hardware clearing update trigger */
     else if (pwm_sim_mode == 2)
       val = 0x00000123u; /* simulate readback mismatch (bit31 cleared) */
+  }
+  if (off == 0x00e104u || off == 0x00e108u || off == 0x00e280u ||
+      off == 0x00e284u) {
+    u32 prev = *(u32 *)(fake_regs + off);
+    int k;
+
+    for (k = 0; k < 8; k++) {
+      u32 sh = (u32)(k * 4);
+      u32 nib = (val >> sh) & 0x3u;
+
+      if (gpio_sim_corrupt_od_ctrl && off == 0x00e104u && k == 5) {
+        /* Corrupt dir/out bits on line 5 to simulate GPIO controller rejecting write */
+        val = (val & ~(0x3u << sh)) | (0x3u << sh);
+      }
+      if (gpio_sim_bad_readback) {
+        /* Keep previous sense bit 2 so readback detects mismatch */
+        val = (val & ~(4u << sh)) | (prev & (4u << sh));
+      } else if (off == 0x00e104u && (gpio_bank0_od_mask & (1u << k))) {
+        /* Real GT 430 PCB behavior: strong external pull-up holds sense=1
+         * even when open-drain line 5 is driven output-low (nib==1). */
+        val |= (4u << sh);
+      } else if (nib & 0x1u) {
+        /* Driven push-pull output: bit 2 sense mirrors bit 1 output level */
+        if (nib & 0x2u)
+          val |= (4u << sh);
+        else
+          val &= ~(4u << sh);
+      }
+    }
   }
   *(u32 *)(fake_regs + off) = val;
 }
@@ -606,12 +641,14 @@ static void test_write_gate(void) {
   CHECK_EQ(nv_hal_set_voltage(P, 900000), -EPERM);
   CHECK_EQ(nv_hal_set_fan(P, 50), -EPERM);
 
-  /* even with the gate open, clock/voltage have no callback; set_fan is
-   * implemented but returns -ENODEV when no fan PWM GPIO was initialized. */
+  /* even with the gate open, set_clock has no callback; set_voltage succeeds
+   * for a valid VBIOS table point (and rejects invalid uV); set_fan returns
+   * -ENODEV when no fan PWM GPIO was initialized. */
   P->hw_write_enable = true;
   CHECK_EQ(nv_hal_write_gate(P, "test"), 0);
   CHECK_EQ(nv_hal_set_clock(P, NV_CLK_CORE, 100000, NULL), -EOPNOTSUPP);
-  CHECK_EQ(nv_hal_set_voltage(P, 900000), -EOPNOTSUPP);
+  CHECK_EQ(nv_hal_set_voltage(P, 900000), 0);
+  CHECK_EQ(nv_hal_set_voltage(P, 912345), -EINVAL);
   CHECK_EQ(nv_hal_set_fan(P, 50), -ENODEV);
 
   /* a latched hardware fault closes the gate for good */
@@ -965,6 +1002,140 @@ static void test_ppwr_busyness(void) {
   CHECK(strstr(sbuf, "gr:80 fb:10 vdec:0 ce:10\n") != NULL);
 }
 
+static void test_voltage_set_and_rollback(void) {
+  /* Physically consistent neighbor nibbles on lines 0..4 (1=low, 4=in-hi, 7=hi, 0=in-lo, 1=low) */
+  static const u32 neighbor_bits = 0x00010741u;
+  /* Real GT 430 DCB 4.0 raw GPIO entries:
+   *   GPIO[5]: e5 04 00 21 -> line 5, VID0, open-drain (byte3 bit0 == 1)
+   *   GPIO[6]: e6 05 00 20 -> line 6, VID1, push-pull
+   *   GPIO[7]: e7 06 00 20 -> line 7, VID2, push-pull */
+  static const u8 raw_g5[4] = {0xe5, 0x04, 0x00, 0x21};
+  static const u8 raw_g6[4] = {0xe6, 0x05, 0x00, 0x20};
+  static const u8 raw_g7[4] = {0xe7, 0x06, 0x00, 0x20};
+  u32 uv = 0, bank;
+  ssize_t n;
+
+  gpio_sim_bad_readback = 0;
+  gpio_bank0_od_mask = (1u << 5); /* line 5 open-drain external pull-up */
+  build_bios(1, 1, 0, 0);
+  CHECK_EQ(setup_board(), 0);
+
+  /* Decode real GT 430 DCB 4.0 GPIO entries and verify open_drain flag */
+  P->gpio_valid = true;
+  P->gpio_entry_count = 3;
+  memset(P->gpio_entries, 0, sizeof(P->gpio_entries));
+  CHECK_EQ(nv_fermi_gpio_decode(raw_g5, 0x40, 4, &P->gpio_entries[0]), 0);
+  CHECK_EQ(nv_fermi_gpio_decode(raw_g6, 0x40, 4, &P->gpio_entries[1]), 0);
+  CHECK_EQ(nv_fermi_gpio_decode(raw_g7, 0x40, 4, &P->gpio_entries[2]), 0);
+  CHECK(P->gpio_entries[0].open_drain);
+  CHECK(!P->gpio_entries[1].open_drain);
+  CHECK(!P->gpio_entries[2].open_drain);
+
+  /* Configure sparse 0x30 voltage table matching GT 430:
+   * VID 0=880mV, VID 1=900mV, VID 3=990mV, VID 5=1080mV */
+  memset(&P->volt_table, 0, sizeof(P->volt_table));
+  P->volt_table.present = true;
+  P->volt_table.version = 0x30;
+  P->volt_table.type = NV_VOLT_TYPE_GPIO;
+  P->volt_table.vidmask = 0x07;
+  P->volt_table.min_uv = 880000;
+  P->volt_table.max_uv = 1080000;
+  P->volt_table.entry_count = 4;
+  P->volt_table.entries[0].vid = 0; P->volt_table.entries[0].uv = 880000;
+  P->volt_table.entries[1].vid = 1; P->volt_table.entries[1].uv = 900000;
+  P->volt_table.entries[2].vid = 3; P->volt_table.entries[2].uv = 990000;
+  P->volt_table.entries[3].vid = 5; P->volt_table.entries[3].uv = 1080000;
+  P->vid_mask = 0x07;
+  P->volt_ready = true;
+  P->volt_gpio_writable = true;
+  P->volt_saved_bank_mask = 0x01;
+  P->volt_vid_bank_bits[0] = (0x3u << 20) | (0x3u << 24) | (0x3u << 28);
+
+  /* Boot state: neighbor pins 0..4 = neighbor_bits, VID = 1:
+   * line 5 open-drain Hi-Z high (0x4: dir=1, sense=1), lines 6,7 driven low (0x1) */
+  bank = neighbor_bits | (0x4u << 20) | (0x1u << 24) | (0x1u << 28);
+  mmio_poke(0x00e104, bank);
+  P->volt_saved_bank_val[0] = bank;
+  P->volt_saved_vid = 1;
+
+  CHECK_EQ(dev_attr_voltage_target_uv.attr.mode, 0644);
+  n = show(&dev_attr_voltage_target_uv);
+  CHECK(n > 0);
+  CHECK_EQ(strcmp(sbuf, "900000\n"), 0);
+
+  /* Closed gate (hw_write_enable=0): voltage shows writable: no, store returns -EPERM */
+  n = show(&dev_attr_voltage);
+  CHECK(strstr(sbuf, "writable: no\n") != NULL);
+  CHECK_EQ(dev_attr_voltage_target_uv.store(&test_dev, &dev_attr_voltage_target_uv,
+                                            "1080000\n", 8), -EPERM);
+
+  /* Open gate (hw_write_enable=1): voltage shows writable: yes */
+  P->hw_write_enable = true;
+  n = show(&dev_attr_voltage);
+  CHECK(strstr(sbuf, "writable: yes\n") != NULL);
+
+  /* Reject voltages not present in the VBIOS table */
+  CHECK_EQ(nv_hal_set_voltage(P, 950000), -EINVAL);
+  CHECK_EQ(nv_hal_set_voltage(P, 700000), -EINVAL);
+  CHECK_EQ(nv_hal_set_voltage(P, 1200000), -EINVAL);
+
+  /* P15: 1080000 uV -> VID 5 (line 5 open-drain Hi-Z=0x0/sense=1, line 6=0x1, line 7 push-pull hi=0x3) */
+  CHECK_EQ(nv_hal_set_voltage(P, 1080000), 0);
+  CHECK_EQ(mmio_peek(0x00e104) & 0x000fffffu, neighbor_bits);
+  CHECK_EQ((mmio_peek(0x00e104) >> 20) & 0x7u, 0x4u); /* OD line 5: dir=1(0), sense=1(4) */
+  CHECK_EQ((mmio_peek(0x00e104) >> 28) & 0x7u, 0x7u); /* PP line 7: dir=0/out=1(3), sense=1(4) */
+  CHECK_EQ(nv_fermi_volt_get(P), 5);
+  CHECK_EQ(nv_hal_read_voltage(P, &uv), 0);
+  CHECK_EQ(uv, 1080000);
+
+  /* Open-drain 1 -> 0 transition: P15 (VID 5) -> P3 (880000 uV, VID 0):
+   * On real GT 430 PCB, external pull-up holds sense=1 even with dir=0/out=0
+   * (nibble = 0x5: ctrl=0x1, sense=0x4); readback verifies dir/out=0x1 and succeeds. */
+  CHECK_EQ(dev_attr_voltage_target_uv.store(&test_dev, &dev_attr_voltage_target_uv,
+                                            "880000\n", 7), 7);
+  CHECK_EQ(mmio_peek(0x00e104) & 0x000fffffu, neighbor_bits);
+  CHECK_EQ((mmio_peek(0x00e104) >> 20) & 0x7u, 0x5u); /* OD line 5: dir=0/out=0(1), ext sense=1(4) */
+  CHECK_EQ((mmio_peek(0x00e104) >> 24) & 0x7u, 0x1u); /* PP line 6: low */
+  CHECK_EQ((mmio_peek(0x00e104) >> 28) & 0x7u, 0x1u); /* PP line 7: low */
+
+  /* Open-drain 0 -> 1 transition: P3 (VID 0) -> P7 (900000 uV, VID 1):
+   * line 5 released to input/Hi-Z (data=0x0, sense=1 via pull-up), NOT 0x3 */
+  CHECK_EQ(nv_hal_set_voltage(P, 900000), 0);
+  CHECK_EQ(mmio_peek(0x00e104) & 0x000fffffu, neighbor_bits);
+  CHECK_EQ((mmio_peek(0x00e104) >> 20) & 0x7u, 0x4u); /* OD line 5: dir=1(0), sense=1(4) */
+  CHECK_EQ(nv_fermi_volt_get(P), 1);
+
+  /* Restore on remove/suspend brings back boot VID 1 (both dir and out bits) */
+  CHECK_EQ(nv_hal_set_voltage(P, 880000), 0);
+  nv_fermi_volt_restore(P);
+  CHECK(!P->volt_gpio_modified);
+  CHECK_EQ(mmio_peek(0x00e104) & 0x000fffffu, neighbor_bits);
+  CHECK_EQ((mmio_peek(0x00e104) >> 20) & 0x3u, 0x0u);
+  CHECK_EQ(nv_fermi_volt_get(P), 1);
+
+  /* Corrupted dir/out control bits on open-drain line 5 -> readback mismatch, rollback + hw_fault */
+  gpio_sim_corrupt_od_ctrl = 1;
+  CHECK_EQ(nv_hal_set_voltage(P, 880000), -EIO);
+  CHECK(P->hw_fault);
+  CHECK_EQ(mmio_peek(0x00e104) & 0x000fffffu, neighbor_bits);
+  CHECK_EQ(nv_hal_set_voltage(P, 900000), -EHWPOISON);
+  gpio_sim_corrupt_od_ctrl = 0;
+
+  /* Push-pull sense readback mismatch (line 7) -> rollback + hw_fault latched */
+  P->hw_fault = false;
+  P->hw_write_enable = true;
+  mmio_poke(0x00e104, bank);
+  gpio_sim_bad_readback = 1;
+  CHECK_EQ(nv_hal_set_voltage(P, 1080000), -EIO);
+  CHECK(P->hw_fault);
+  CHECK_EQ(mmio_peek(0x00e104) & 0x000fffffu, neighbor_bits);
+  CHECK_EQ(mmio_peek(0x00e104) & P->volt_vid_bank_bits[0],
+           P->volt_saved_bank_val[0] & P->volt_vid_bank_bits[0]);
+  CHECK_EQ(nv_hal_set_voltage(P, 900000), -EHWPOISON);
+  gpio_sim_bad_readback = 0;
+  gpio_bank0_od_mask = 0;
+}
+
 int main(void) {
   test_perf_parse();
   test_volt_tables();
@@ -984,6 +1155,7 @@ int main(void) {
   test_sysfs_fault();
   test_fan_pwm_and_rollback();
   test_ppwr_busyness();
+  test_voltage_set_and_rollback();
   teardown_board();
   free(fake_regs);
   fake_regs = NULL;

@@ -11,7 +11,7 @@ It is a **monitor release**: no clock, voltage, fan or P-state is changed.
 | Supported ids | `10de:0de1` GT 430 (GF108), `10de:0f00` GT 630 / GF108 |
 | Changes operating state | no (no clock / voltage / fan / P-state write) |
 | MMIO writes | only read-support writes - see below |
-| sysfs | 14 attributes (13 read-only `0444`, plus `fan_duty_percent` `0644` gated by `hw_write_enable=1`) |
+| sysfs | 15 attributes (13 read-only `0444`, plus `fan_duty_percent` & `voltage_target_uv` `0644` gated by `hw_write_enable=1`) |
 | Host tests | `WERROR=1 sh tests/run_host_tests.sh` - pass |
 | Real hardware | **verified** on physical GT 430 (`10de:0de1`, GF108, Linux 7.3 — all 11 sysfs attributes validated) |
 
@@ -200,7 +200,8 @@ register.  Reads are serialized by `priv->mon_lock`.
 | `clocks` | live core/GPC/memory clocks, crystal, SPPLLs, memory clock source, `pll_lock_timeout` |
 | `clock_status` | full clock monitor output: per-engine path/source/PLL enable/lock/divider and the memory clock path |
 | `pstate_table` | decoded PERF table with resolved uV range |
-| `voltage` | current VID lines and the commanded voltage |
+| `voltage` | current VID lines and the commanded voltage (`writable: yes/no`) |
+| `voltage_target_uv` | (`0644`) current/target core voltage in uV; writes require `hw_write_enable=1`, exact VBIOS table match, `udelay(195)` settle, and readback |
 | `voltage_table` | decoded VBIOS voltage table and vmap |
 | `voltage_caps` | voltage capability discovery (read-only view) |
 | `temp_c` | last sensor reading, or `unavailable (<errno>)` |
@@ -386,8 +387,12 @@ the I2C pad/latch, re-init the thermal sensor, re-read voltage and clocks.
   `fan_duty_percent` `0644`, requires `hw_write_enable=1`, clamps below
   VBIOS `min_duty`, waits up to 2 ms for bit 31 clear, verifies readback,
   rolls back + latches `hw_fault` on error, restores boot registers on
-  suspend/remove) and PPWR hardware busyness counters (`pmu.c`:
-  `0x10a504..0x10a54c`, `gpu_busy_percent`, `gpu_busy_detail`).
+  suspend/remove), gated GPIO VID voltage control (`nv_hw_ops.set_voltage` /
+  `voltage_target_uv` `0644`, requires `hw_write_enable=1`, exact VBIOS
+  table point only, atomic per-bank `nv_mask32`, `udelay(195)` VRM settle,
+  sense readback + rollback + `hw_fault`, restore on suspend/remove), and
+  PPWR hardware busyness counters (`pmu.c`: `0x10a504..0x10a54c`,
+  `gpu_busy_percent`, `gpu_busy_detail`).
 
 ## 11. Build, install, test
 

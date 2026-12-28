@@ -234,8 +234,7 @@ static int nv_fermi_parse_therm_fan_fallback(struct nv_fermi_priv *priv,
   f->type = (fan_gpio && fan_gpio->param) || got_freq ? 1 : 0;
   f->present = true;
   pr_info(DRV_NAME ": fan: thermal-table fallback ver=0x%02x type=%u "
-                   "duty=%u..%u%% freq=%u Hz (read-only, fan control not "
-                   "implemented)\n",
+                   "duty=%u..%u%% freq=%u Hz\n",
           f->version, f->type, f->min_duty, f->max_duty, f->pwm_freq_hz);
   return 0;
 }
@@ -287,8 +286,7 @@ int nv_fermi_parse_fan_table(struct nv_fermi_priv *priv) {
   if (!f->pwm_freq_hz)
     f->pwm_freq_hz = 25000;
   f->present = true;
-  pr_info(DRV_NAME ": fan: VBIOS table type=%u duty=%u..%u%% freq=%u Hz "
-                   "(read-only, fan control not implemented)\n",
+  pr_info(DRV_NAME ": fan: VBIOS table type=%u duty=%u..%u%% freq=%u Hz\n",
           f->type, f->min_duty, f->max_duty, f->pwm_freq_hz);
   return 0;
 }

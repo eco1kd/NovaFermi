@@ -233,11 +233,53 @@ static ssize_t voltage_show(struct device *dev,
   len += sysfs_emit_at(buf, len,
                        "source: VBIOS voltage table (commanded value, not a "
                        "measurement)\n");
-  len += sysfs_emit_at(buf, len, "writable: no\n");
+  len += sysfs_emit_at(buf, len, "writable: %s\n",
+                       (priv->hw_write_enable && priv->volt_gpio_writable)
+                           ? "yes"
+                           : "no");
   mutex_unlock(&priv->mon_lock);
   return len;
 }
 static DEVICE_ATTR_RO(voltage);
+
+static ssize_t voltage_target_uv_show(struct device *dev,
+                                      struct device_attribute *attr __maybe_unused,
+                                      char *buf) {
+  struct nv_fermi_priv *priv = nv_mon_priv(dev);
+  u32 uv = 0;
+  int ret;
+
+  if (!priv)
+    return -ENODEV;
+  mutex_lock(&priv->mon_lock);
+  ret = nv_hal_read_voltage(priv, &uv);
+  mutex_unlock(&priv->mon_lock);
+  if (ret)
+    return sysfs_emit(buf, "unavailable (%d)\n", ret);
+  return sysfs_emit(buf, "%u\n", uv);
+}
+
+static ssize_t voltage_target_uv_store(struct device *dev,
+                                       struct device_attribute *attr __maybe_unused,
+                                       const char *buf, size_t count) {
+  struct nv_fermi_priv *priv = nv_mon_priv(dev);
+  unsigned int uv = 0;
+  int ret;
+
+  if (!priv)
+    return -ENODEV;
+  ret = kstrtouint(buf, 10, &uv);
+  if (ret)
+    return ret;
+
+  mutex_lock(&priv->mon_lock);
+  ret = nv_hal_set_voltage(priv, (u32)uv);
+  mutex_unlock(&priv->mon_lock);
+  if (ret)
+    return ret;
+  return (ssize_t)count;
+}
+static DEVICE_ATTR_RW(voltage_target_uv);
 
 static ssize_t voltage_table_show(struct device *dev,
                                   struct device_attribute *attr __maybe_unused,
@@ -536,11 +578,12 @@ static DEVICE_ATTR_RO(hw_write_enable);
 static struct attribute *nv_fermi_attrs[] = {
     &dev_attr_clocks.attr,           &dev_attr_clock_status.attr,
     &dev_attr_pstate_table.attr,     &dev_attr_voltage.attr,
-    &dev_attr_voltage_table.attr,    &dev_attr_voltage_caps.attr,
-    &dev_attr_temp_c.attr,           &dev_attr_thermal_status.attr,
-    &dev_attr_fan_table.attr,        &dev_attr_fan_duty_percent.attr,
-    &dev_attr_gpu_busy_percent.attr, &dev_attr_gpu_busy_detail.attr,
-    &dev_attr_hw_fault.attr,         &dev_attr_hw_write_enable.attr,
+    &dev_attr_voltage_target_uv.attr,&dev_attr_voltage_table.attr,
+    &dev_attr_voltage_caps.attr,     &dev_attr_temp_c.attr,
+    &dev_attr_thermal_status.attr,   &dev_attr_fan_table.attr,
+    &dev_attr_fan_duty_percent.attr, &dev_attr_gpu_busy_percent.attr,
+    &dev_attr_gpu_busy_detail.attr,  &dev_attr_hw_fault.attr,
+    &dev_attr_hw_write_enable.attr,
     NULL,
 };
 

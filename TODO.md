@@ -32,7 +32,7 @@ Current version: **1.0.2** (`main`, Phase 4a — read-only monitor layer for NVI
 - [x] Implement PPWR hardware busyness counters (`pmu.c`, 5-slot `0x10a504..0x10a54c`, 31-bit wrap-around deltas, `gpu_busy_percent`, `gpu_busy_detail`).
 - [ ] Parse BIT `'C'` PLL limits table and BIT `'M'` RAMCFG/DDR3 timing table from GT 430 VBIOS.
 - [ ] Implement safe core/GPC clock switching via `nv_hw_ops.set_clock` with bounded PLL lock wait, readback verification, and rollback.
-- [ ] Implement safe voltage switching (GPIO VID / PWM) via `nv_hw_ops.set_voltage` strictly within VBIOS-verified uV bounds (`880..1080 mV` on GT 430).
+- [x] Implement safe voltage switching (GPIO VID) via `nv_hw_ops.set_voltage` and `voltage_target_uv` (`0644` behind `hw_write_enable=1`, exact VBIOS table points only, `udelay(195)` settle, readback, rollback + `hw_fault`, restore on suspend/remove).
 - [ ] Implement safe two-step DDR3 memory clock switching after RAM/timing compatibility verification.
 
 ## Planned — Phase 5 (Governor & Display)
