@@ -26,15 +26,43 @@ Current version: **1.0.2** (`main`, Phase 4a — read-only monitor layer for NVI
 - [x] Cross-checked all 11 sysfs attributes 1-to-1 against `nouveau` / `lm_sensors` (`temp_c=37`, `core_khz=405000`, `gpc_khz=810000`, `mem_khz=324000`, `voltage` VID 1 -> `900000 uV`, `P3`/`P7`/`P15`, PWM fan `35..100%` @ `2500 Hz`, `hw_fault=none`).
 - [x] Documented real hardware bench and outputs in `docs/HARDWARE_GT430.md` and added `tests/test_gt430_vbios.c`.
 
-## Current / Next — Phase 4b (Controlled Power & Clock Management, `hw_write_enable=1`)
+## Completed — Phase 4b (Controlled Power & Clock Management, hw_write_enable=1)
 
 - [x] Implement thermal-aware fan PWM control (`nv_hw_ops.set_fan`, `fan_duty_percent` `0644` behind `hw_write_enable=1`, `min_duty` clamp, 2 ms bit-31 poll, readback, rollback + `hw_fault`, restore on suspend/remove).
 - [x] Implement PPWR hardware busyness counters (`pmu.c`, 5-slot `0x10a504..0x10a54c`, 31-bit wrap-around deltas, `gpu_busy_percent`, `gpu_busy_detail`).
 - [x] Implement safe voltage switching (GPIO VID) via `nv_hw_ops.set_voltage` and `voltage_target_uv` (`0644` behind `hw_write_enable=1`, exact VBIOS table points only, `udelay(195)` settle, open-drain dir/out readback, rollback + `hw_fault`, restore on suspend/remove).
 - [x] Implement safe core/GPC & two-step DDR3 memory clock switching and VBIOS P-state switching (`nv_hw_ops.set_clock`, `pstate_target` `0644`, strict rise/fall voltage-clock ordering, `ENB_LCKDET=0`, GF108 forbidden-register guard, boot restore on suspend/remove). MCLK retuning is gated by `mem_reclock_enable` (default 0).
-- [ ] DDR3 self-refresh (Falcon fexec `0x10f090`/`0x10f210`) + PDISP ISO pause (`0x611200`) so `mem_reclock_enable` can become the default.
-- [ ] Validate Phase 4b (`fan_duty_percent`, `voltage_target_uv`, `pstate_target`, `gpu_busy_percent`) on physical GT 430 with `hw_write_enable=1`.
+- [x] Validate Phase 4b (`fan_duty_percent`, `voltage_target_uv`, `pstate_target`, `gpu_busy_percent`) on physical GT 430 with `hw_write_enable=1`.
 
-## Planned — Phase 5 (Governor & Display)
-- [ ] Dynamic P-state / thermal governor (load & temperature-driven transitions with thermal throttling).
-- [ ] Basic DRM/KMS bring-up (modesetting foundation for GF108).
+## Current / Next — Phase 5 (Governor & Basic DRM/KMS Display)
+- [ ] Implement in-kernel dynamic P-state and thermal fan governor (`delayed_work` polling `PPWR` `gpu_busy_percent` and `temp_c` with hysteresis, gated by `hw_write_enable=1` + thermal throttling protection).
+- [ ] Register minimal `DRM` device (`/dev/dri/card0`) with `Dumb Buffers` support (`drm_gem_shmem_helper` or BAR1 VRAM backing).
+- [ ] Parse DCB display outputs (`HDMI` / `DVI` / `VGA`) and implement `drm_connector` + `EDID` probing over existing `nv_fermi_i2c_0..7` adapters.
+- [ ] Bring up basic `KMS` pipeline (`CRTC`, `Encoder`, `Primary Plane`, `VPLL` pixel clock, and `PDISP` `0x610000+` scanout / page flip).
+- [ ] Validate Phase 5 on physical GT 430 (`fbcon` console and `X11` `modesetting` desktop output at native monitor resolution).
+
+### Phase 6 — VRAM Manager, GPU MMU & DRM GEM
+- [ ] Detect DDR3 VRAM capacity and configure `BAR1` / `BAR2` (`PRAMIN`) access windows with bounds validation.
+- [ ] Implement `VRAM` range/buddy allocator with host unit tests.
+- [ ] Initialize GF108 `GPU MMU` page tables in `PRAMIN` and virtual address mapping.
+- [ ] Implement `DRM GEM` object lifecycle (`gem_create`, `mmap`, `PRIME` / `DMA-BUF` export & import).
+
+### Phase 7 — Hardware IRQ (MSI), PFIFO & 2D Engine (`NVC0_2D`, `0x902d`)
+- [ ] Register PCIe `MSI` / `NV_PMC_INTR_0` interrupt handler with storm protection.
+- [ ] Bring up `PFIFO` command submission channels (`USERD`, ring `pushbuf`, `GET`/`PUT` pointers, semaphore fences).
+- [ ] Initialize `NVC0_2D` (`0x902d`) engine for hardware-accelerated blits and solid fills in X11.
+
+### Phase 8 — DDR3 Memory Reclocking (`Falcon fexec` + `PDISP ISO Pause`)
+- [ ] Parse VBIOS DDR3 timing/strap tables (clean-room method).
+- [ ] Execute atomic `Falcon` (`PPWR`) memory transition scripts wrapped in `PDISP` ISO pause (`0x611200`) and DDR3 self-refresh (`0x10f090`/`0x10f210`).
+- [ ] Enable `mem_reclock_enable=1` by default for glitch-free `135 <-> 324 <-> 535 MHz` memory scaling.
+
+### Phase 9 — 3D Engine (`PGRAPH` / `NVC0_3D`, `0x9097`) & Mesa Integration
+- [ ] Initialize `PGRAPH` (`GPC`/`TPC` units on `GF108`) and context switching microcode.
+- [ ] Support `NVC0_3D` (`0x9097`) command streams, shaders, and render targets.
+- [ ] Wire userspace rendering `ioctl`s to `Mesa` (`nvc0` / `NVK`) for hardware-accelerated OpenGL/Vulkan and Wayland compositors.
+
+### Phase 10 — In-Kernel Governor, Video Decode (`VP4`) & `v2.0` Release
+- [ ] Finalize autonomous in-kernel dynamic P-state governor (`P3 <-> P7 <-> P15`) and thermal fan curve with hysteresis driven by `PPWR` (`0x10a504..0x10a54c`) and `PTHERM`.
+- [ ] Add `VP4` / `MSPDEC` hardware video decode support (`VA-API` / `VDPAU`).
+- [ ] Expand PCI ID support across Fermi (`GF106`, `GF116`, `GF119`, `GF100`/`GF114`) and package `DKMS v2.0`.
