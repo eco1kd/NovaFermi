@@ -21,6 +21,7 @@
 #include "../vbios.c"
 #include "../gpio.c"
 #include "../i2c.c"
+#include "../disp.c"
 #include "../nv_hw.c"
 #include "../pstate.c"
 #include "../clk.c"
@@ -36,6 +37,15 @@ static u8 *fake_vram_vbios;
 static size_t fake_vram_vbios_len;
 static int fails;
 static int checks;
+
+/* Minimal I2C bit-bang DDC responder on reg 0x00e138 (nv_fermi_i2c_0):
+ * pulls SDA low during ACK/read bits when enabled so nv_fermi_ddc_probe_bus()
+ * receives ACK + byte 0x00. */
+static bool ddc_sim_enabled;
+static bool ddc_sim_prev_scl;
+static bool ddc_sim_prev_sda;
+static int ddc_sim_bit_idx;
+static bool ddc_sim_active;
 
 #define CHECK(cond) do { \
   checks++; \
@@ -66,6 +76,15 @@ u32 nv_test_rd32(const void *addr) {
       return *(const u32 *)(fake_vram_vbios + (off - NV_PRAMIN_VBIOS_OFFSET));
     return 0;
   }
+  if (off == 0x00e138u && ddc_sim_enabled && ddc_sim_active) {
+    u32 v = *(const u32 *)(fake_bar0 + off);
+    /* Pull SDA low on ACK (bit 8) and during all 8 read bits (0x00 byte) */
+    if (ddc_sim_bit_idx == 8 || (ddc_sim_bit_idx >= 0 && ddc_sim_bit_idx < 8 && (v & 2u))) {
+      /* On read-byte phase or ACK slot, drive SDA=0 */
+      return v & ~2u;
+    }
+    return v;
+  }
   return *(const u32 *)(fake_bar0 + off);
 }
 
@@ -77,6 +96,29 @@ void nv_test_wr32(void *addr, u32 val) {
     exit(2);
   }
   *(u32 *)(fake_bar0 + off) = val;
+  if (off == 0x00e138u && ddc_sim_enabled) {
+    bool scl = !!(val & 1u);
+    bool sda = !!(val & 2u);
+
+    if (scl && ddc_sim_prev_scl && ddc_sim_prev_sda && !sda) {
+      /* START condition */
+      ddc_sim_active = true;
+      ddc_sim_bit_idx = 0;
+    } else if (scl && ddc_sim_prev_scl && !ddc_sim_prev_sda && sda) {
+      /* STOP condition */
+      ddc_sim_active = false;
+      ddc_sim_bit_idx = 0;
+    } else if (ddc_sim_active && !scl && ddc_sim_prev_scl) {
+      /* Falling edge of SCL advances bit slot (0..8) */
+      ddc_sim_bit_idx = (ddc_sim_bit_idx + 1) % 9;
+    }
+    ddc_sim_prev_scl = scl;
+    ddc_sim_prev_sda = sda;
+  }
+  /* Simulate VPLL lock bit (bit 17) when GF108 VPLL COEF is programmed
+   * (VPLL0 = 0x614140, VPLL1 = 0x614940 -> COEF at +0x04). */
+  if (off == 0x614144u || off == 0x614944u)
+    *(u32 *)(fake_bar0 + off - 4u) |= 0x00020000u;
 }
 
 /* Force PRAMIN fallback by making pci_map_rom() return NULL. */
@@ -195,6 +237,56 @@ int main(int argc, char **argv) {
   CHECK(priv->i2c_bus_count > 0);
   CHECK(!priv->mmio_fault);
 
+  /* 4b. DCB 0x40 display outputs, connector table & CCB I2C mapping (Phase 5b.1) */
+  CHECK_EQ(nv_fermi_parse_disp(priv), 0);
+  CHECK(priv->disp_valid);
+  CHECK_EQ(priv->dcb.conn_table_off, 0x5079);
+  CHECK_EQ(priv->disp_output_count, 4);
+  CHECK_EQ(priv->disp_conn_count, 3);
+  if (priv->disp_output_count == 4) {
+    const struct nv_disp_conn *c0 = nv_fermi_disp_conn_find(priv, 0);
+    const struct nv_disp_conn *c1 = nv_fermi_disp_conn_find(priv, 1);
+    const struct nv_disp_conn *c2 = nv_fermi_disp_conn_find(priv, 2);
+    struct nv_i2c_bus *b0 = nv_fermi_i2c_bus_by_ccb(priv, 0);
+    struct nv_i2c_bus *b1 = nv_fermi_i2c_bus_by_ccb(priv, 1);
+    struct nv_i2c_bus *b9 = nv_fermi_i2c_bus_by_ccb(priv, 9);
+
+    /* DCB[0]: TMDS on DVI-I (conn 0, i2c 0, heads 0x3) */
+    CHECK_EQ(priv->disp_outputs[0].type, NV_DCB_OUT_TMDS);
+    CHECK_EQ(priv->disp_outputs[0].i2c_idx, 0);
+    CHECK_EQ(priv->disp_outputs[0].heads, 0x3);
+    CHECK_EQ(priv->disp_outputs[0].conn_idx, 0);
+
+    /* DCB[1]: Analog CRT on DVI-I (conn 0, i2c 0, heads 0x3) */
+    CHECK_EQ(priv->disp_outputs[1].type, NV_DCB_OUT_ANALOG);
+    CHECK_EQ(priv->disp_outputs[1].i2c_idx, 0);
+    CHECK_EQ(priv->disp_outputs[1].heads, 0x3);
+    CHECK_EQ(priv->disp_outputs[1].conn_idx, 0);
+
+    /* DCB[2]: TMDS on HDMI-A (conn 1, i2c 9, heads 0x3) */
+    CHECK_EQ(priv->disp_outputs[2].type, NV_DCB_OUT_TMDS);
+    CHECK_EQ(priv->disp_outputs[2].i2c_idx, 9);
+    CHECK_EQ(priv->disp_outputs[2].heads, 0x3);
+    CHECK_EQ(priv->disp_outputs[2].conn_idx, 1);
+
+    /* DCB[3]: Analog CRT on VGA (conn 2, i2c 1, heads 0x3) */
+    CHECK_EQ(priv->disp_outputs[3].type, NV_DCB_OUT_ANALOG);
+    CHECK_EQ(priv->disp_outputs[3].i2c_idx, 1);
+    CHECK_EQ(priv->disp_outputs[3].heads, 0x3);
+    CHECK_EQ(priv->disp_outputs[3].conn_idx, 2);
+
+    /* Connector table: DVI-I, HDMI-A, VGA */
+    CHECK(c0 != NULL && c0->type == NV_DCB_CONN_DVI_I);
+    CHECK(c1 != NULL && c1->type == NV_DCB_CONN_HDMI_A);
+    CHECK(c2 != NULL && c2->type == NV_DCB_CONN_VGA);
+
+    /* CCB index -> registered I2C bus resolution */
+    CHECK(b0 != NULL && b0->ccb_index == 0);
+    CHECK(b1 != NULL && b1->ccb_index == 1);
+    CHECK(b9 != NULL && b9->ccb_index == 9);
+    CHECK(nv_fermi_i2c_bus_by_ccb(priv, 0xff) == NULL);
+  }
+
   /* 5. PERF / P-states: 0x03 (50/135 MHz), 0x07 (405/324 MHz), 0x0f (700/535 MHz).
    * On Fermi PERF 4.0, sub-entry 0x03 is shader clock = 2 * core (GPC) clock. */
   CHECK_EQ(nv_fermi_parse_perf(priv), 0);
@@ -251,6 +343,69 @@ int main(int argc, char **argv) {
   CHECK_EQ(priv->fan_table.min_duty, 35);
   CHECK_EQ(priv->fan_table.max_duty, 100);
   CHECK_EQ(priv->fan_table.pwm_freq_hz, 2500);
+
+  /* 8. Phase 5b.2: VPLL divider calculation, PDISP save/restore & 1-byte DDC probe */
+  {
+    struct nv_vpll_coefs vpll;
+    struct nv_i2c_bus *b0 = nv_fermi_i2c_bus_by_ccb(priv, 0);
+    struct nv_i2c_bus *b1 = nv_fermi_i2c_bus_by_ccb(priv, 1);
+
+    /* Out-of-range clocks rejected */
+    CHECK_EQ(nv_fermi_vpll_calc(1000, &vpll), -EINVAL);
+    CHECK_EQ(nv_fermi_vpll_calc(500000, &vpll), -EINVAL);
+
+    /* 1024x768 @ 60 Hz (65.000 MHz) */
+    CHECK_EQ(nv_fermi_vpll_calc(65000, &vpll), 0);
+    CHECK(vpll.m >= 1 && vpll.m <= 63);
+    CHECK(vpll.n >= 8 && vpll.n <= 255);
+    CHECK(vpll.p >= 1 && vpll.p <= 63);
+    CHECK(vpll.actual_khz >= 64995 && vpll.actual_khz <= 65005);
+
+    /* 1920x1080 @ 60 Hz (148.500 MHz) */
+    CHECK_EQ(nv_fermi_vpll_calc(148500, &vpll), 0);
+    CHECK(vpll.m >= 1 && vpll.m <= 63);
+    CHECK(vpll.n >= 8 && vpll.n <= 255);
+    CHECK(vpll.p >= 1 && vpll.p <= 63);
+    CHECK(vpll.actual_khz >= 148495 && vpll.actual_khz <= 148505);
+
+    /* PDISP armed state snapshot (NV507D offsets) + VPLL/DAC/SOR + restore */
+    *(u32 *)(fake_bar0 + 0x610ad4u) = 148500u; /* Head 0 armed clk */
+    *(u32 *)(fake_bar0 + 0x610b1cu) = (1080u << 16) | 1920u; /* HEAD_SET_SIZE */
+    *(u32 *)(fake_bar0 + 0x610b24u) = 0x00100000u | (1920u * 4u); /* PITCH layout */
+    *(u32 *)(fake_bar0 + 0x610a88u) = 0u; /* HEAD_SET_OFFSET */
+    *(u32 *)(fake_bar0 + 0x610b5cu) = 0x1u; /* DAC0 armed on Head 0 */
+    *(u32 *)(fake_bar0 + 0x614144u) = 0x00010203u; /* boot VPLL0 coef */
+    *(u32 *)(fake_bar0 + 0x614944u) = 0x00040506u; /* boot VPLL1 coef */
+    nv_fermi_disp_hw_init(priv);
+    CHECK(priv->disp_hw_saved);
+    CHECK(priv->disp_scanout_armed);
+    CHECK_EQ(priv->disp_scanout_w, 1920);
+    CHECK_EQ(priv->disp_scanout_h, 1080);
+    CHECK_EQ(priv->disp_scanout_pitch, 1920 * 4);
+    CHECK_EQ(priv->disp_armed_dac_mask, 0x1);
+    CHECK_EQ(priv->disp_armed_sor_mask, 0x0);
+
+    CHECK_EQ(nv_fermi_vpll_set(priv, 0, 65000), 0);
+    CHECK_EQ(nv_fermi_vpll_set(priv, 1, 148500), 0);
+    CHECK((*(u32 *)(fake_bar0 + 0x614140u) & 0x10u) == 0); /* ENB_LCKDET=0 */
+    CHECK((*(u32 *)(fake_bar0 + 0x614940u) & 0x10u) == 0); /* ENB_LCKDET=0 */
+    CHECK_EQ(nv_fermi_dac_enable(priv, 0, true), 0);
+    CHECK_EQ(nv_fermi_sor_enable(priv, 0, true), 0);
+    nv_fermi_disp_hw_restore(priv);
+    CHECK_EQ(*(u32 *)(fake_bar0 + 0x614144u), 0x00010203u);
+    CHECK_EQ(*(u32 *)(fake_bar0 + 0x614944u), 0x00040506u);
+
+    /* 1-byte DDC probe: bus 1 (no monitor -> NACK -> false), bus 0 (monitor -> true) */
+    CHECK(b0 != NULL && b1 != NULL);
+    ddc_sim_enabled = false;
+    CHECK(!nv_fermi_ddc_probe_bus(priv, b1));
+    ddc_sim_enabled = true;
+    ddc_sim_prev_scl = true;
+    ddc_sim_prev_sda = true;
+    ddc_sim_active = false;
+    CHECK(nv_fermi_ddc_probe_bus(priv, b0));
+    ddc_sim_enabled = false;
+  }
 
   nv_fermi_i2c_fini(priv);
   kfree(priv->vbios);

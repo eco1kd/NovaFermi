@@ -681,6 +681,11 @@ int nv_fermi_parse_dcb(struct nv_fermi_priv *priv, struct nv_dcb_header *dcb) {
     }
   }
 
+  if (dcb->header_len >= 22) {
+    dcb->conn_table_off = p[20] | (p[21] << 8);
+    pr_info(DRV_NAME ": DCB conn_table_off=0x%04x\n", dcb->conn_table_off);
+  }
+
   if (nv_fermi_dump_tables && dcb->entry_count && dcb->entry_len) {
     size_t entries_off = (size_t)dcb_off + dcb->header_len;
     size_t dump_len = min_t(size_t, (size_t)dcb->entry_count * dcb->entry_len,

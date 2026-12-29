@@ -729,3 +729,16 @@ struct nv_i2c_bus *nv_fermi_i2c_bus_get(struct nv_fermi_priv *priv, int idx) {
     return NULL;
   return &priv->i2c_buses[idx];
 }
+
+struct nv_i2c_bus *nv_fermi_i2c_bus_by_ccb(struct nv_fermi_priv *priv,
+                                           u8 ccb_idx) {
+  int i;
+
+  if (!priv || !priv->i2c_ready)
+    return NULL;
+  for (i = 0; i < priv->i2c_bus_count; i++) {
+    if (priv->i2c_buses[i].ccb_index == (int)ccb_idx)
+      return &priv->i2c_buses[i];
+  }
+  return NULL;
+}

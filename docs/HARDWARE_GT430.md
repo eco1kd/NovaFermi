@@ -157,3 +157,15 @@ Verified live Ring 0 hardware control and automatic rollback on `0000:05:00.0` (
   - `P15`: `core=698625 kHz`, `gpc=1397250 kHz`, `mem=324000 kHz`, `uv=1080000` (`VID 5`)
   - `P3`: `core=50625 kHz`, `gpc=101250 kHz`, `mem=324000 kHz`, `uv=900000` (`VID 1`)
   - `rmmod` rollback: restored to `405000 / 810000 / 324000 kHz` @ `900000 uV` (`hw_fault: none`).
+
+## 6. Phase 5 Verification: Auto-Governor & Basic DRM/KMS Display
+
+Verified live in-kernel dynamic governor (`gov.c`) and basic DRM/KMS framebuffer output (`drm.c`, `disp.c`) on `0000:05:00.0` (Linux `7.3.11-arch1-2`) with `hw_write_enable=1`:
+
+### 6.1 In-Kernel Auto-Governor (`gov.c`)
+- **Autonomous loop**: 150 ms `delayed_work` polling `PPWR` (`gpu_busy_percent`) and `PTHERM` (`temp_c`) (`governor running (auto, 3 P-states)`), keeping idle fan duty at `35%` (`44°C`).
+- **Manual override & recovery**: Writing `65` to `fan_duty_percent` automatically switched `governor_mode` to `manual`; writing `auto` back to `governor_mode` resumed autonomous control (`ticks: 7`, `fan_duty_percent: 35`, `hw_fault: none`).
+
+### 6.2 Basic DRM/KMS & `fbcon` Display (`drm.c`, `disp.c`)
+- **DCB & Live Monitor EDID**: Parsed 3 DCB `0x40` connectors (`DVI-I-1`, `HDMI-A-1`, `VGA-1`) and read real monitor EDID over `nv_fermi_i2c_0` (`manufacturer=ACI product=0x20d9 version=1.3`, **ASUS VS208**, native `1600x900 @ 60 Hz`, `108.0 MHz`).
+- **`simple-framebuffer` Handoff & `fbcon`**: Cleanly handed off display ownership (`vgaarb: deactivate vga console`, `[drm] Initialized nv_fermi_drv 1.0.2 for 0000:05:00.0 on minor 0`) and bound `fb0: nv_fermi_drvdrm frame buffer device` (`BAR1 scanout=ready, fbcon active`) locked 1:1 to the VBIOS boot raster (`1024x768`, `pitch=4096`) with crisp console text and zero visual artifacts.

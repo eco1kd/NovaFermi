@@ -12,9 +12,13 @@ obj-m += nv_fermi_drv.o
 #   voltbios.o  VBIOS vmap/voltage table parser (read-only)
 #   volt.o      voltage monitor (VID/PWM -> uV, no voltage writes)
 #   therm.o     thermal monitor, fuse read, read-only fan table decode
+#   pmu.o       PPWR busyness counters
+#   gov.o       Phase 5a auto governor (P-states + fan curve)
+#   disp.o      Phase 5b.1 DCB 0x40 display output & connector parser
+#   drm.o       Phase 5b.1 DRM/KMS skeleton & EDID DDC
 #   sysfs.o     read-only telemetry attributes
 nv_fermi_drv-objs := core.o nv_hw.o vbios.o gpio.o i2c.o pstate.o clk.o \
-	voltbios.o volt.o therm.o pmu.o sysfs.o
+	voltbios.o volt.o therm.o pmu.o gov.o disp.o drm.o sysfs.o
 
 KDIR ?= /lib/modules/$(shell uname -r)/build
 PWD  := $(shell pwd)

@@ -34,14 +34,14 @@ Current version: **1.0.2** (`main`, Phase 4a — read-only monitor layer for NVI
 - [x] Implement safe core/GPC & two-step DDR3 memory clock switching and VBIOS P-state switching (`nv_hw_ops.set_clock`, `pstate_target` `0644`, strict rise/fall voltage-clock ordering, `ENB_LCKDET=0`, GF108 forbidden-register guard, boot restore on suspend/remove). MCLK retuning is gated by `mem_reclock_enable` (default 0).
 - [x] Validate Phase 4b (`fan_duty_percent`, `voltage_target_uv`, `pstate_target`, `gpu_busy_percent`) on physical GT 430 with `hw_write_enable=1`.
 
-## Current / Next — Phase 5 (Governor & Basic DRM/KMS Display)
-- [ ] Implement in-kernel dynamic P-state and thermal fan governor (`delayed_work` polling `PPWR` `gpu_busy_percent` and `temp_c` with hysteresis, gated by `hw_write_enable=1` + thermal throttling protection).
-- [ ] Register minimal `DRM` device (`/dev/dri/card0`) with `Dumb Buffers` support (`drm_gem_shmem_helper` or BAR1 VRAM backing).
-- [ ] Parse DCB display outputs (`HDMI` / `DVI` / `VGA`) and implement `drm_connector` + `EDID` probing over existing `nv_fermi_i2c_0..7` adapters.
-- [ ] Bring up basic `KMS` pipeline (`CRTC`, `Encoder`, `Primary Plane`, `VPLL` pixel clock, and `PDISP` `0x610000+` scanout / page flip).
-- [ ] Validate Phase 5 on physical GT 430 (`fbcon` console and `X11` `modesetting` desktop output at native monitor resolution).
+## Completed — Phase 5 (Governor & Basic DRM/KMS Display)
+- [x] Implement in-kernel dynamic P-state and thermal fan governor (`gov.c`, 150 ms `delayed_work` polling `PPWR` `gpu_busy_percent` and `temp_c` with hysteresis, `governor_mode` `0644` / `governor_status` `0444` / `gov_enable=1`, manual override, gated by `hw_write_enable=1` + hard thermal override).
+- [x] Register `DRM` device (`/dev/dri/cardN`, `drm.c`) with `DRIVER_MODESET | DRIVER_GEM | DRIVER_ATOMIC`, `Dumb Buffers` (`DRM_GEM_SHMEM_DRIVER_OPS`), `fbdev`/`fbcon` (`DRM_FBDEV_SHMEM_DRIVER_OPS` + `drm_client_setup_with_fourcc`), and `simple-framebuffer` aperture handoff.
+- [x] Parse DCB 0x40 display outputs & connector table (`disp.c`: `DVI-I` / `HDMI-A` / `VGA`) and implement `drm_connector` + 1-byte DDC EEPROM detection + `drm_edid_read_ddc` over `nv_fermi_i2c_0..7` adapters.
+- [x] Implement `BAR1` linear VRAM scanout blit (`XRGB8888`, `FB_DAMAGE_CLIPS`), GF108 fractional `VPLL` (`0x614100+`, `ENB_LCKDET=0`), `DAC`/`SOR` enable, and PDISP boot state save/restore.
+- [x] Validate Phase 5 on physical GT 430 (`fbcon` console and `X11` `modesetting` desktop output at native monitor resolution).
 
-### Phase 6 — VRAM Manager, GPU MMU & DRM GEM
+## Current / Next — Phase 6 (VRAM Manager, GPU MMU & DRM GEM)
 - [ ] Detect DDR3 VRAM capacity and configure `BAR1` / `BAR2` (`PRAMIN`) access windows with bounds validation.
 - [ ] Implement `VRAM` range/buddy allocator with host unit tests.
 - [ ] Initialize GF108 `GPU MMU` page tables in `PRAMIN` and virtual address mapping.

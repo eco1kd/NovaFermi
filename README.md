@@ -11,7 +11,7 @@ It is a **monitor release**: no clock, voltage, fan or P-state is changed.
 | Supported ids | `10de:0de1` GT 430 (GF108), `10de:0f00` GT 630 / GF108 |
 | Changes operating state | no (no clock / voltage / fan / P-state write) |
 | MMIO writes | only read-support writes - see below |
-| sysfs | 16 attributes (13 read-only `0444`, plus `pstate_target`, `fan_duty_percent` & `voltage_target_uv` `0644` gated by `hw_write_enable=1`) |
+| sysfs | 18 attributes (14 read-only `0444`, plus `pstate_target`, `fan_duty_percent`, `voltage_target_uv` & `governor_mode` `0644` gated by `hw_write_enable=1`) |
 | Host tests | `WERROR=1 sh tests/run_host_tests.sh` - pass |
 | Real hardware | **verified** on physical GT 430 (`10de:0de1`, GF108, Linux 7.3 — all 11 sysfs attributes validated) |
 
@@ -209,6 +209,8 @@ register.  Reads are serialized by `priv->mon_lock`.
 | `thermal_status` | sensor state, reading, thresholds, error counters |
 | `fan_table` | decoded VBIOS fan table (`min_duty`, `max_duty`, PWM Hz) |
 | `fan_duty_percent` | (`0644`) current fan PWM duty (%); writes require `hw_write_enable=1` and clamp to `[min_duty, max_duty]` |
+| `governor_mode` | (`0644`) auto governor mode (`auto` / `manual`); switching to `auto` requires `gov_enable=1` and `hw_write_enable=1`; manual writes to `pstate_target`, `fan_duty_percent` or `voltage_target_uv` automatically switch to `manual` |
+| `governor_status` | (`0444`) governor state: mode (`auto`/`manual`/`disabled`), active flag, target P-state, fan duty, last GR busy %, temperature, tick/switch counters, and `thermal_throttle` |
 | `gpu_busy_percent` | (`0444`) live GR engine busyness (0..100%) from PPWR 31-bit counters |
 | `gpu_busy_detail` | (`0444`) per-engine PPWR busyness (`gr`, `fb`, `vdec`, `ce`) and raw counters |
 | `hw_fault` | latched critical hardware fault, if any |
@@ -290,6 +292,10 @@ mem_reclock_enable=0  (0444) allow P-state switches to retune MCLK.  Default 0:
                              boot frequency (no screen artifacts) until DDR3
                              self-refresh / PDISP ISO pause exist.  1 is
                              experimental.
+gov_enable=1          (0444) enable the Phase 5a in-kernel auto governor
+                             (default 1).  Hardware writes still require
+                             hw_write_enable=1; with hw_write_enable=0 the
+                             governor stays idle and performs no writes.
 therm_sensor_enable=1 (0444) allow the thermal sensor setup writes
                              (0x020008/0x02000c).  0 skips them; the fuse
                              window read of 0x1a8 still happens.
@@ -372,9 +378,10 @@ the I2C pad/latch, re-init the thermal sensor, re-read voltage and clocks.
 ## 10. Verification status
 
 * **Host tests**: `WERROR=1 make test` passes — Phase 3 (VBIOS/DCB/GPIO/I2C,
-  105 checks), Phase 4 (HAL, PERF, clock/voltage/thermal monitors, sysfs,
-  write gate, readback, bounds check, 273 checks), and real GT 430 VBIOS dump
-  tests (`tests/test_gt430_vbios.c` against `gt430_vbios.rom`, 63 checks).
+  105 checks), Phase 4/5a (HAL, PERF, clock/voltage/thermal monitors, gated
+  Phase 4b writes, Phase 5a auto governor, sysfs, write gate, readback, bounds
+  check, 639 checks), real GT 430 VBIOS dump tests (`tests/test_gt430_vbios.c`
+  against `gt430_vbios.rom`, 121 checks), and `tests/check_docs.sh`.
 * **Kernel module build**: `make` builds `build/nv_fermi_drv.ko` cleanly with
   zero warnings on Linux 7.3 (`arch1`), keeping the repository root free of
   build artifacts.
@@ -398,6 +405,21 @@ the I2C pad/latch, re-init the thermal sensor, re-read voltage and clocks.
   register guard, boot restore on suspend/remove), and PPWR hardware busyness
   counters (`pmu.c`: `0x10a504..0x10a54c`, `gpu_busy_percent`,
   `gpu_busy_detail`).
+* **Phase 5a (complete)**: in-kernel dynamic P-state and fan-curve auto
+  governor (`gov.c`, 150 ms `delayed_work` under `mon_lock`, gated by
+  `gov_enable=1` + `hw_write_enable=1`, fast up-step / 8-tick hysteresis
+  down-step, piecewise-linear fan curve with 3 °C dead band, hard thermal
+  override at `therm_max_c` or sensor error, manual override on sysfs writes,
+  `governor_mode` `0644`, `governor_status` `0444`, clean
+  `cancel_delayed_work_sync()` before restore/unmap on suspend/remove).
+* **Phase 5b (complete)**: DRM/KMS pipeline (`drm.c`, `/dev/dri/cardN`,
+  `DRIVER_MODESET | DRIVER_GEM | DRIVER_ATOMIC`, `DRM_GEM_SHMEM_DRIVER_OPS`
+  Dumb Buffers, `DRM_FBDEV_SHMEM_DRIVER_OPS` + `drm_client_setup_with_fourcc`
+  for `fbcon`, aperture handoff from `simple-framebuffer`, 2 atomic CRTCs +
+  `XRGB8888` primary planes blitting damaged rects into linear `BAR1` VRAM),
+  DCB 0x40 display/connector parser (`disp.c`: `DVI-I`, `HDMI-A`, `VGA`),
+  reliable 1-byte DDC EEPROM detection + `drm_edid_read_ddc`, and clean-room
+  GF108 `VPLL` / `DAC` / `SOR` programming with boot register save/restore.
 
 ## 11. Build, install, test
 

@@ -9,6 +9,10 @@
 #include <linux/mutex.h>
 #include <linux/pci.h>
 #include <linux/types.h>
+#include <linux/workqueue.h>
+#ifndef NV_FERMI_HOST_TEST
+#include <drm/drm_device.h>
+#endif
 
 #define DRV_NAME "nv_fermi_drv"
 #define NV_FERMI_VERSION "1.0.2"
@@ -63,6 +67,8 @@
 #define NV_MAX_I2C_ENTRIES 32
 #define NV_MAX_GPIO_ENTRIES 64
 #define NV_MAX_I2C_BUSES 10
+#define NV_MAX_DISP_OUTPUTS 16
+#define NV_MAX_DISP_CONNS 16
 #define NV_MAX_PSTATES 32
 /* Normalised voltage architecture limits.  Every VID value (0..255) and
  * every vmap entry (0..255) can be represented, so a VBIOS table is never
@@ -111,7 +117,64 @@ struct nv_dcb_header {
 	u16 i2c_table_off;
 	u16 gpio_table_off;
 	u16 i2c_devices_table_off;
+	u16 conn_table_off;
 };
+
+/* DCB 4.0 display output types (bits 3:0 of entry word 0) */
+enum nv_dcb_output_type {
+	NV_DCB_OUT_ANALOG = 0x0,
+	NV_DCB_OUT_TV = 0x1,
+	NV_DCB_OUT_TMDS = 0x2,
+	NV_DCB_OUT_LVDS = 0x3,
+	NV_DCB_OUT_DP = 0x6,
+	NV_DCB_OUT_EOL = 0xe,
+	NV_DCB_OUT_UNUSED = 0xf,
+};
+
+/* DCB connector table type codes (byte 0 of connector entry) */
+enum nv_dcb_conn_type {
+	NV_DCB_CONN_VGA = 0x00,
+	NV_DCB_CONN_DVI_I = 0x30,
+	NV_DCB_CONN_DVI_D = 0x31,
+	NV_DCB_CONN_LVDS = 0x40,
+	NV_DCB_CONN_LVDS_SPWG = 0x41,
+	NV_DCB_CONN_DP = 0x46,
+	NV_DCB_CONN_EDP = 0x47,
+	NV_DCB_CONN_HDMI_C = 0x60,
+	NV_DCB_CONN_HDMI_A = 0x61,
+	NV_DCB_CONN_UNUSED = 0xff,
+};
+
+/* Decoded DCB display output entry (Phase 5b.1) */
+struct nv_disp_output {
+	u8 index;    /* DCB entry index */
+	u8 type;     /* enum nv_dcb_output_type */
+	u8 i2c_idx;  /* CCB table index for DDC */
+	u8 heads;    /* head bitmask (bit 0 = Head 0, bit 1 = Head 1) */
+	u8 conn_idx; /* index into DCB connector table */
+	u8 or_mask;  /* output resource bitmask */
+	u32 raw[2];
+};
+
+/* Decoded DCB connector table entry (Phase 5b.1) */
+struct nv_disp_conn {
+	u8 index;
+	u8 type;     /* enum nv_dcb_conn_type */
+	u32 raw;
+};
+
+/* GF108 VPLL fractional divider coefficients (Phase 5b.2) */
+struct nv_vpll_coefs {
+	u32 n;
+	s32 fn;
+	u32 m;
+	u32 p;
+	u32 actual_khz;
+};
+
+#define NV_DISP_MAX_HEADS 2
+#define NV_DISP_MAX_DACS 3
+#define NV_DISP_MAX_SORS 4
 
 /* Decoded DCB I2C (CCB) entry */
 struct nv_i2c_entry {
@@ -442,9 +505,17 @@ struct nv_hw_ops {
 };
 
 struct nv_fermi_priv {
+#ifndef NV_FERMI_HOST_TEST
+	struct drm_device drm;
+#endif
+	bool drm_registered;
+
 	struct pci_dev *pdev;
 	void __iomem *bar0;
 	resource_size_t bar0_len;
+	void __iomem *bar1;
+	resource_size_t bar1_len;
+	bool bar1_requested;
 
 	/* 1.0.2: the hardware abstraction layer and the monitor lock */
 	const struct nv_hw_ops *hw;
@@ -472,6 +543,32 @@ struct nv_fermi_priv {
 	struct mutex i2c_lock;
 	u32 crystal_khz;
 	bool i2c_ready;
+
+	/* Phase 5b.1/5b.2: parsed DCB display outputs, connectors & PDISP state */
+	struct nv_disp_output disp_outputs[NV_MAX_DISP_OUTPUTS];
+	int disp_output_count;
+	struct nv_disp_conn disp_conns[NV_MAX_DISP_CONNS];
+	int disp_conn_count;
+	bool disp_valid;
+	bool disp_hw_saved;
+	bool disp_hw_modified;
+	bool disp_scanout_armed;
+	u32 disp_scanout_w;
+	u32 disp_scanout_h;
+	u32 disp_scanout_pitch;
+	u64 disp_scanout_off;
+	u32 disp_boot_clk_khz[NV_DISP_MAX_HEADS];
+	u8 disp_armed_dac_mask; /* bit d = DAC d attached to an active head */
+	u8 disp_armed_sor_mask; /* bit s = SOR s attached to an active head */
+	u32 disp_saved_vpll_ctrl[NV_DISP_MAX_HEADS];
+	u32 disp_saved_vpll_coef[NV_DISP_MAX_HEADS];
+	u32 disp_saved_vpll_cfg[NV_DISP_MAX_HEADS];
+	u32 disp_saved_vpll_frac[NV_DISP_MAX_HEADS];
+	u32 disp_saved_rgclk[NV_DISP_MAX_HEADS];
+	u32 disp_saved_dac_clk[NV_DISP_MAX_DACS];
+	u32 disp_saved_dac_pwr[NV_DISP_MAX_DACS];
+	u32 disp_saved_sor_clk[NV_DISP_MAX_SORS];
+	u32 disp_saved_sor_pwr[NV_DISP_MAX_SORS];
 
 	/* Phase 4 (1.0.2): parsed PSTATE profiles */
 	struct nv_pstate pstates[NV_MAX_PSTATES];
@@ -553,6 +650,29 @@ struct nv_fermi_priv {
 	bool pmu_primed;
 	u32 pmu_last_ref;
 	u32 pmu_last_cnt[NV_PMU_SLOT_COUNT];
+
+	/* Phase 5a: in-kernel auto governor (P-states + fan curve) */
+	bool gov_inited;
+	bool gov_enable;          /* module parameter gov_enable */
+	bool gov_manual;          /* governor_mode == manual */
+	bool gov_running;         /* work is armed and may write hardware */
+	bool gov_thermal_throttle;
+	struct delayed_work gov_work;
+	u8 gov_ids[NV_MAX_PSTATES]; /* P-state ids sorted by core clock, ascending */
+	int gov_np;
+	int gov_idx;              /* index into gov_ids of the active P-state, -1 unknown */
+	int gov_up_cnt;
+	int gov_down_cnt;
+	int gov_busy_pct;
+	bool gov_busy_valid;
+	int gov_temp_c;
+	bool gov_temp_valid;
+	int gov_fan_pct;          /* last duty applied by the governor, -1 unknown */
+	int gov_fan_ref_temp;
+	bool gov_fan_ref_valid;
+	bool gov_fan_ok;
+	u32 gov_ticks;
+	u32 gov_switches;
 
 	/* Phase 4 (1.0.2): MMIO bounds fault (set by the register accessors
 	 * when an access would leave BAR0; probe aborts if it is set) */
@@ -697,6 +817,8 @@ int nv_fermi_i2c_init(struct nv_fermi_priv *priv);
 void nv_fermi_i2c_fini(struct nv_fermi_priv *priv);
 void nv_fermi_i2c_resume(struct nv_fermi_priv *priv);
 struct nv_i2c_bus *nv_fermi_i2c_bus_get(struct nv_fermi_priv *priv, int idx);
+struct nv_i2c_bus *nv_fermi_i2c_bus_by_ccb(struct nv_fermi_priv *priv,
+					   u8 ccb_idx);
 int nv_fermi_i2c_xfer(struct nv_fermi_priv *priv, struct nv_i2c_bus *bus,
 		      struct i2c_msg *msgs, int num);
 int nv_fermi_i2c_read_regs(struct nv_fermi_priv *priv, struct nv_i2c_bus *bus,
@@ -793,9 +915,42 @@ int nv_fermi_fan_set_percent(struct nv_fermi_priv *priv, int percent);
 int nv_fermi_pwm_info(u8 line, u32 *ctrl, u32 *bit, u32 *idx);
 u32 nv_fermi_pwm_clock(struct nv_fermi_priv *priv);
 
+/* gov.c - Phase 5a auto governor (P-states + fan curve) */
+void nv_fermi_gov_init(struct nv_fermi_priv *priv);
+int nv_fermi_gov_start(struct nv_fermi_priv *priv);
+void nv_fermi_gov_stop(struct nv_fermi_priv *priv);
+void nv_fermi_gov_tick(struct nv_fermi_priv *priv);
+int nv_fermi_gov_set_auto(struct nv_fermi_priv *priv);
+void nv_fermi_gov_set_manual(struct nv_fermi_priv *priv);
+int nv_fermi_gov_fan_curve(int temp_c, int min_duty, int max_duty, int warn_c,
+			   int max_c);
+void nv_fermi_therm_limits(int *warn_c, int *max_c);
+
 /* pmu.c - PPWR hardware busyness counters */
 int nv_fermi_pmu_init(struct nv_fermi_priv *priv);
 int nv_fermi_pmu_sample(struct nv_fermi_priv *priv, struct nv_pmu_busy *out);
+
+/* disp.c - Phase 5b.1/5b.2 DCB 0x40 parser, VPLL & PDISP control */
+int nv_fermi_parse_disp(struct nv_fermi_priv *priv);
+const struct nv_disp_conn *nv_fermi_disp_conn_find(struct nv_fermi_priv *priv,
+						   u8 conn_idx);
+const char *nv_fermi_dcb_out_type_name(u8 type);
+const char *nv_fermi_dcb_conn_type_name(u8 type);
+int nv_fermi_vpll_calc(u32 target_khz, struct nv_vpll_coefs *out);
+void nv_fermi_disp_hw_init(struct nv_fermi_priv *priv);
+void nv_fermi_disp_hw_restore(struct nv_fermi_priv *priv);
+int nv_fermi_vpll_set(struct nv_fermi_priv *priv, int head, u32 target_khz);
+int nv_fermi_dac_enable(struct nv_fermi_priv *priv, int dac_id, bool enable);
+int nv_fermi_sor_enable(struct nv_fermi_priv *priv, int sor_id, bool enable);
+bool nv_fermi_ddc_probe_bus(struct nv_fermi_priv *priv, struct nv_i2c_bus *bus);
+
+/* drm.c - Phase 5b.1 DRM/KMS skeleton & EDID DDC */
+#ifndef NV_FERMI_HOST_TEST
+extern const struct drm_driver nv_fermi_drm_driver;
+#endif
+int nv_fermi_drm_init(struct nv_fermi_priv *priv);
+int nv_fermi_drm_register(struct nv_fermi_priv *priv);
+void nv_fermi_drm_unregister(struct nv_fermi_priv *priv);
 
 /* sysfs.c - read-only telemetry interface */
 extern const struct attribute_group nv_fermi_attr_group;

@@ -69,6 +69,14 @@ MODULE_PARM_DESC(therm_max_c,
                  "(default 95; monitor threshold, not a hardware limit)");
 
 #define NV_FUSE_CTRL 0x021000
+
+/* Monitor thresholds for the governor (warn / critical, degrees C). */
+void nv_fermi_therm_limits(int *warn_c, int *max_c) {
+  if (warn_c)
+    *warn_c = nv_fermi_therm_warn_c;
+  if (max_c)
+    *max_c = nv_fermi_therm_max_c;
+}
 #define NV_FUSE_ENABLE 0x022400
 #define NV_FUSE_DATA 0x021100
 #define NV_FUSE_ENABLE_BIT 0x00000800

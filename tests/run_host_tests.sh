@@ -35,3 +35,5 @@ if [ -f "$DIR/../gt430_vbios.rom" ]; then
     "$DIR/test_gt430_vbios.c" -o "${OUT}_gt430"
   "${OUT}_gt430" "$DIR/../gt430_vbios.rom"
 fi
+
+sh "$DIR/check_docs.sh"

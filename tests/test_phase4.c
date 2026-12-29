@@ -24,6 +24,7 @@
 #include "../volt.c"
 #include "../therm.c"
 #include "../pmu.c"
+#include "../gov.c"
 #include "../sysfs.c"
 
 #define FAKE_SIZE 0x138000u
@@ -49,6 +50,7 @@ static int ptherm_sim_require_didt;
 static char gpc_seq[64];
 static int gpc_seq_n;
 static int forbidden_reg_hits;
+static unsigned long wr_count; /* every MMIO write that reaches the fake BAR0 */
 enum { TRACE_VOLT = 1, TRACE_CORE = 2, TRACE_MEM = 3 };
 static int trace_ops[32];
 static int trace_cnt;
@@ -92,6 +94,7 @@ void nv_test_wr32(void *addr, u32 val) {
   }
   if (nv_gf108_reg_forbidden((u32)off))
     forbidden_reg_hits++;
+  wr_count++;
   if (off == 0x00e104u)
     trace_push(TRACE_VOLT);
   else if (off == 0x137004u || off == 0x1371d0u)
@@ -1424,6 +1427,415 @@ static void test_pstate_switch_and_invariants(void) {
   ptherm_sim_require_didt = 0;
 }
 
+/* ------------------------------------------------------------------ */
+/*  Phase 5a: auto governor                                            */
+/* ------------------------------------------------------------------ */
+
+static u32 gov_ref_acc, gov_gr_acc;
+
+/* Real GT 430-like board: P3/P7/P15, GPIO VID, PTHERM, fuse + sensor, PPWR
+ * counters and the PWM fan on GPIO line 16.  Boots in P7. */
+static void setup_gov_board(void) {
+  static const u8 raw_g5[4] = {0xe5, 0x04, 0x00, 0x21};
+  static const u8 raw_g6[4] = {0xe6, 0x05, 0x00, 0x20};
+  static const u8 raw_g7[4] = {0xe7, 0x06, 0x00, 0x20};
+  u32 bank;
+
+  pll_sim_auto_lock = 1;
+  ptherm_sim_require_didt = 1;
+  pwm_sim_mode = 0;
+  gpio_sim_bad_readback = 0;
+  gpio_sim_corrupt_od_ctrl = 0;
+  gpio_bank0_od_mask = (1u << 5);
+  forbidden_reg_hits = 0;
+  gov_ref_acc = 1000;
+  gov_gr_acc = 0;
+
+  build_bios(1, 1, 0, 0);
+  CHECK_EQ(setup_board(), 0);
+  poke_fuses(1, 64);
+  mmio_poke(0x020400, 40);
+  CHECK_EQ(nv_fermi_therm_init(P), 0);
+
+  mmio_poke(0x020004, 0x000001ffu);
+  mmio_poke(0x020130, 0x00000200u);
+  mmio_poke(0x020160, 0x00000011u);
+  mmio_poke(0x020180, 0x00000022u);
+  mmio_poke(0x0201a0, 0x00000033u);
+  mmio_poke(0x00e800, 0x00000001u);
+  mmio_poke(0x00e804, (60u << 8) | 1u);
+  mmio_poke(0x00e820, 0x00000001u);
+  mmio_poke(0x00e824, (60u << 8) | 1u);
+  mmio_poke(0x137100, 0x00000000u);
+  mmio_poke(0x137160, 0x00000003u);
+  mmio_poke(0x1371d0, 0x80000002u);
+  mmio_poke(0x137250, 0x80000100u);
+  mmio_poke(0x1373f0, 0x00000000u);
+  mmio_poke(0x137360, 0x00000001u);
+  mmio_poke(0x137300, 0x00000003u);
+  mmio_poke(0x137310, 0x80000008u);
+
+  P->pstate_count = 3;
+  memset(P->pstates, 0, sizeof(P->pstates));
+  /* deliberately unsorted: the governor must sort by core clock */
+  P->pstates[0].pstate = 15; P->pstates[0].freq[NV_CLK_CORE] = 1400000; P->pstates[0].freq[NV_CLK_MEMORY] = 535000; P->pstates[0].uv = 1080000; P->pstates[0].uv_valid = true;
+  P->pstates[1].pstate = 3;  P->pstates[1].freq[NV_CLK_CORE] = 101000;  P->pstates[1].freq[NV_CLK_MEMORY] = 135000; P->pstates[1].uv = 880000;  P->pstates[1].uv_valid = true;
+  P->pstates[2].pstate = 7;  P->pstates[2].freq[NV_CLK_CORE] = 810000;  P->pstates[2].freq[NV_CLK_MEMORY] = 324000; P->pstates[2].uv = 900000;  P->pstates[2].uv_valid = true;
+
+  P->gpio_valid = true;
+  P->gpio_entry_count = 4;
+  memset(P->gpio_entries, 0, sizeof(P->gpio_entries));
+  CHECK_EQ(nv_fermi_gpio_decode(raw_g5, 0x40, 4, &P->gpio_entries[0]), 0);
+  CHECK_EQ(nv_fermi_gpio_decode(raw_g6, 0x40, 4, &P->gpio_entries[1]), 0);
+  CHECK_EQ(nv_fermi_gpio_decode(raw_g7, 0x40, 4, &P->gpio_entries[2]), 0);
+  P->gpio_entries[3].line = 16;
+  P->gpio_entries[3].func = NV_GPIO_FAN;
+  P->gpio_entries[3].log[1] = 1;
+  P->gpio_entries[3].param = 1;
+  memset(&P->volt_table, 0, sizeof(P->volt_table));
+  P->volt_table.present = true; P->volt_table.version = 0x30;
+  P->volt_table.type = NV_VOLT_TYPE_GPIO; P->volt_table.vidmask = 0x07;
+  P->volt_table.min_uv = 880000; P->volt_table.max_uv = 1080000;
+  P->volt_table.entry_count = 4;
+  P->volt_table.entries[0].vid = 0; P->volt_table.entries[0].uv = 880000;
+  P->volt_table.entries[1].vid = 1; P->volt_table.entries[1].uv = 900000;
+  P->volt_table.entries[2].vid = 3; P->volt_table.entries[2].uv = 990000;
+  P->volt_table.entries[3].vid = 5; P->volt_table.entries[3].uv = 1080000;
+  P->vid_mask = 0x07; P->volt_ready = true; P->volt_gpio_writable = true;
+  P->volt_saved_bank_mask = 0x01;
+  P->volt_vid_bank_bits[0] = (0x3u << 20) | (0x3u << 24) | (0x3u << 28);
+  bank = (0x4u << 20) | (0x1u << 24) | (0x1u << 28);
+  mmio_poke(0x00e104, bank);
+  P->volt_saved_bank_val[0] = bank;
+  CHECK_EQ(nv_fermi_clk_init(P), 0);
+
+  P->fan_table.present = true;
+  P->fan_table.min_duty = 35;
+  P->fan_table.max_duty = 100;
+  P->fan_table.pwm_freq_hz = 25000;
+  mmio_poke(0x00e28c, 0x00000001u);
+  mmio_poke(0x00e280, 0x00000005u);
+  mmio_poke(0x00e114, 1000u);
+  mmio_poke(0x00e118, 0x000001f4u);
+  CHECK_EQ(nv_fermi_fan_init(P), 0);
+
+  CHECK_EQ(nv_fermi_pmu_init(P), 0);
+  mmio_poke(0x10a508, gov_ref_acc);
+  mmio_poke(0x10a518, gov_gr_acc);
+  CHECK_EQ(nv_fermi_pmu_sample(P, &(struct nv_pmu_busy){0}), 0); /* prime */
+  nv_fermi_gov_init(P);
+}
+
+/* One governor tick with a synthetic GR busyness of busy_pct. */
+static void gov_tick(int busy_pct) {
+  gov_ref_acc += 1000;
+  gov_gr_acc += (u32)busy_pct * 10u;
+  mmio_poke(0x10a508, gov_ref_acc);
+  mmio_poke(0x10a518, gov_gr_acc);
+  mutex_lock(&P->mon_lock);
+  nv_fermi_gov_tick(P);
+  mutex_unlock(&P->mon_lock);
+}
+
+static void gov_ticks(int n, int busy_pct) {
+  while (n-- > 0)
+    gov_tick(busy_pct);
+}
+
+static int gov_active_pstate(void) {
+  u8 id = 0;
+
+  return nv_fermi_pstate_get_active(P, &id) ? -1 : (int)id;
+}
+
+static int gov_fan_hw_percent(void) {
+  int pct = -1;
+
+  (void)nv_fermi_fan_get_percent(P, &pct);
+  return pct;
+}
+
+static void test_governor_fan_curve(void) {
+  /* t<=45: min; 45..warn: min->75; warn..max: 75->max; >=max: max */
+  CHECK_EQ(nv_fermi_gov_fan_curve(20, 35, 100, 80, 95), 35);
+  CHECK_EQ(nv_fermi_gov_fan_curve(45, 35, 100, 80, 95), 35);
+  CHECK_EQ(nv_fermi_gov_fan_curve(62, 35, 100, 80, 95), 35 + 40 * 17 / 35);
+  CHECK_EQ(nv_fermi_gov_fan_curve(80, 35, 100, 80, 95), 75);
+  CHECK_EQ(nv_fermi_gov_fan_curve(87, 35, 100, 80, 95), 75 + 25 * 7 / 15);
+  CHECK_EQ(nv_fermi_gov_fan_curve(95, 35, 100, 80, 95), 100);
+  CHECK_EQ(nv_fermi_gov_fan_curve(120, 35, 100, 80, 95), 100);
+  /* mid point is clamped into the VBIOS duty range */
+  CHECK_EQ(nv_fermi_gov_fan_curve(80, 35, 60, 80, 95), 60);
+  CHECK_EQ(nv_fermi_gov_fan_curve(70, 80, 100, 80, 95), 80 + 0);
+}
+
+static void test_governor_gate_closed(void) {
+  unsigned long w;
+
+  setup_gov_board();
+  CHECK(!P->hw_write_enable);
+  CHECK(P->gov_enable);
+  w = wr_count;
+
+  /* hw_write_enable=0: never armed, no work queued, no register writes */
+  CHECK_EQ(nv_fermi_gov_start(P), 0);
+  CHECK(!P->gov_running);
+  CHECK_EQ(P->gov_work.pending, 0);
+  gov_ticks(20, 90);
+  CHECK_EQ(P->gov_ticks, 0u);
+  CHECK_EQ(wr_count, w);
+  CHECK_EQ(nv_fermi_gov_set_auto(P), -EPERM);
+  CHECK_EQ(dev_attr_governor_mode.store(&test_dev, &dev_attr_governor_mode,
+                                        "auto\n", 5), -EPERM);
+  CHECK_EQ(wr_count, w);
+
+  /* a stray tick with the gate closed stops itself and still writes nothing */
+  P->gov_running = true;
+  gov_ticks(5, 90);
+  CHECK(!P->gov_running);
+  CHECK_EQ(wr_count, w);
+  CHECK_EQ(gov_active_pstate(), 7);
+
+  /* gov_enable=0 refuses auto even with an open gate */
+  P->hw_write_enable = true;
+  P->gov_enable = false;
+  CHECK_EQ(nv_fermi_gov_set_auto(P), -EOPNOTSUPP);
+  CHECK_EQ(wr_count, w);
+}
+
+static void test_governor_pstate_hysteresis(void) {
+  unsigned long w;
+  int i;
+
+  setup_gov_board();
+  P->hw_write_enable = true;
+  CHECK_EQ(nv_fermi_gov_start(P), 0);
+  CHECK(P->gov_running);
+  CHECK_EQ(P->gov_work.pending, 1);
+  CHECK_EQ(P->gov_np, 3);
+  CHECK_EQ(P->gov_ids[0], 3);   /* sorted by core clock, not by VBIOS order */
+  CHECK_EQ(P->gov_ids[1], 7);
+  CHECK_EQ(P->gov_ids[2], 15);
+  CHECK_EQ(P->gov_idx, 1);
+
+  /* P7 -> P15 needs > 75 % for two consecutive ticks */
+  gov_ticks(1, 80);
+  CHECK_EQ(gov_active_pstate(), 7);
+  gov_ticks(1, 50);              /* dip resets the counter */
+  gov_ticks(1, 80);
+  CHECK_EQ(gov_active_pstate(), 7);
+  trace_reset();
+  gov_ticks(1, 80);
+  CHECK_EQ(gov_active_pstate(), 15);
+  CHECK(trace_cnt >= 2);
+  CHECK_EQ(trace_ops[0], TRACE_VOLT);   /* voltage before clocks on the way up */
+  CHECK_EQ(trace_ops[1], TRACE_CORE);
+  CHECK_EQ(P->gov_switches, 1u);
+
+  /* P15 -> P7 only after 8 consecutive ticks below 20 % */
+  gov_ticks(7, 5);
+  CHECK_EQ(gov_active_pstate(), 15);
+  gov_ticks(1, 40);              /* mid load resets the down counter */
+  gov_ticks(7, 5);
+  CHECK_EQ(gov_active_pstate(), 15);
+  trace_reset();
+  gov_ticks(1, 5);
+  CHECK_EQ(gov_active_pstate(), 7);
+  CHECK_EQ(trace_ops[0], TRACE_CORE);   /* clocks before voltage on the way down */
+  CHECK_EQ(trace_ops[1], TRACE_VOLT);
+
+  /* P7 -> P3 after another 8 idle ticks; the lowest level is a floor */
+  gov_ticks(7, 0);
+  CHECK_EQ(gov_active_pstate(), 7);
+  gov_ticks(1, 0);
+  CHECK_EQ(gov_active_pstate(), 3);
+  gov_ticks(20, 0);
+  CHECK_EQ(gov_active_pstate(), 3);
+
+  /* P3 -> P7 needs > 60 % (2 ticks), then P7 -> P15 needs > 75 % */
+  gov_ticks(2, 65);
+  CHECK_EQ(gov_active_pstate(), 7);
+  gov_ticks(2, 65);              /* 65 % is not enough for the top level */
+  CHECK_EQ(gov_active_pstate(), 7);
+  gov_ticks(2, 90);
+  CHECK_EQ(gov_active_pstate(), 15);
+  w = wr_count;
+  for (i = 0; i < 10; i++)
+    gov_tick(90);                /* already at the top: nothing to do */
+  CHECK_EQ(gov_active_pstate(), 15);
+  CHECK_EQ(forbidden_reg_hits, 0);
+  (void)w;
+}
+
+static void test_governor_fan_hysteresis(void) {
+  unsigned long w;
+
+  setup_gov_board();
+  P->hw_write_enable = true;
+  CHECK_EQ(nv_fermi_gov_start(P), 0);
+
+  mmio_poke(0x020400, 40);
+  gov_tick(40);
+  CHECK_EQ(P->gov_fan_pct, 35);
+  CHECK_EQ(gov_fan_hw_percent(), 35);
+
+  /* +-2 C stays inside the dead band: no fan register write at all */
+  w = wr_count;
+  mmio_poke(0x020400, 42);
+  gov_tick(40);
+  CHECK_EQ(wr_count, w);
+  mmio_poke(0x020400, 38);
+  gov_tick(40);
+  CHECK_EQ(wr_count, w);
+
+  /* a 25 C step moves the duty along the curve */
+  mmio_poke(0x020400, 65);
+  gov_tick(40);
+  CHECK_EQ(P->gov_fan_pct, 35 + 40 * 20 / 35);
+  CHECK_EQ(gov_fan_hw_percent(), 35 + 40 * 20 / 35);
+  CHECK(!P->gov_thermal_throttle);
+}
+
+static void test_governor_thermal_override(void) {
+  setup_gov_board();
+  P->hw_write_enable = true;
+  CHECK_EQ(nv_fermi_gov_start(P), 0);
+  gov_ticks(2, 90);
+  CHECK_EQ(gov_active_pstate(), 15);
+
+  /* temp >= therm_max_c: fan at max_duty, coldest P-state, throttle flag */
+  mmio_poke(0x020400, 95);
+  gov_tick(95);
+  CHECK(P->gov_thermal_throttle);
+  CHECK_EQ(P->gov_fan_pct, 100);
+  CHECK_EQ(gov_fan_hw_percent(), 100);
+  CHECK_EQ(gov_active_pstate(), 3);
+
+  /* still throttled between warn and max, and no up-step despite 100 % load */
+  mmio_poke(0x020400, 85);
+  gov_ticks(6, 100);
+  CHECK(P->gov_thermal_throttle);
+  CHECK_EQ(gov_active_pstate(), 3);
+
+  /* cleared only below therm_warn_c */
+  mmio_poke(0x020400, 79);
+  gov_tick(100);
+  CHECK(!P->gov_thermal_throttle);
+  gov_ticks(2, 100);
+  CHECK_EQ(gov_active_pstate(), 7);
+
+  /* sensor failure (implausible reading) behaves like an overtemperature */
+  mmio_poke(0x020400, 250);
+  gov_tick(100);
+  CHECK(P->gov_thermal_throttle);
+  CHECK(!P->gov_temp_valid);
+  CHECK_EQ(P->gov_fan_pct, 100);
+  CHECK_EQ(gov_active_pstate(), 3);
+  CHECK_EQ(forbidden_reg_hits, 0);
+}
+
+static void test_governor_manual_override(void) {
+  unsigned long w;
+  ssize_t n;
+
+  setup_gov_board();
+  P->hw_write_enable = true;
+  CHECK_EQ(nv_fermi_gov_start(P), 0);
+  CHECK_EQ(dev_attr_governor_mode.attr.mode, 0644);
+  CHECK_EQ(dev_attr_governor_status.attr.mode, 0444);
+  n = show(&dev_attr_governor_mode);
+  CHECK(n > 0);
+  CHECK_EQ(strcmp(sbuf, "auto\n"), 0);
+
+  /* manual pstate_target write switches the governor to manual */
+  CHECK_EQ(dev_attr_pstate_target.store(&test_dev, &dev_attr_pstate_target,
+                                        "3\n", 2), 2);
+  n = show(&dev_attr_governor_mode);
+  CHECK_EQ(strcmp(sbuf, "manual\n"), 0);
+  w = wr_count;
+  gov_ticks(10, 100);            /* governor must not override P3 */
+  CHECK_EQ(gov_active_pstate(), 3);
+  CHECK_EQ(wr_count, w);
+  n = show(&dev_attr_governor_status);
+  CHECK(n > 0);
+  CHECK(strstr(sbuf, "mode: manual\n") != NULL);
+
+  /* back to auto: it resumes, resyncs with the live P-state and up-steps */
+  CHECK_EQ(dev_attr_governor_mode.store(&test_dev, &dev_attr_governor_mode,
+                                        "bogus\n", 6), -EINVAL);
+  CHECK_EQ(dev_attr_governor_mode.store(&test_dev, &dev_attr_governor_mode,
+                                        "auto\n", 5), 5);
+  CHECK(!P->gov_manual);
+  gov_ticks(2, 70);
+  CHECK_EQ(gov_active_pstate(), 7);
+
+  /* manual fan write */
+  CHECK_EQ(dev_attr_fan_duty_percent.store(&test_dev, &dev_attr_fan_duty_percent,
+                                           "80\n", 3), 3);
+  CHECK(P->gov_manual);
+  w = wr_count;
+  mmio_poke(0x020400, 70);
+  gov_ticks(5, 90);
+  CHECK_EQ(wr_count, w);
+  CHECK_EQ(gov_fan_hw_percent(), 80);
+
+  /* manual voltage write */
+  CHECK_EQ(dev_attr_governor_mode.store(&test_dev, &dev_attr_governor_mode,
+                                        "auto\n", 5), 5);
+  CHECK(!P->gov_manual);
+  CHECK_EQ(dev_attr_voltage_target_uv.store(&test_dev,
+                                            &dev_attr_voltage_target_uv,
+                                            "900000\n", 7), 7);
+  CHECK(P->gov_manual);
+
+  /* status shows the live view */
+  CHECK_EQ(dev_attr_governor_mode.store(&test_dev, &dev_attr_governor_mode,
+                                        "manual\n", 7), 7);
+  n = show(&dev_attr_governor_status);
+  CHECK(n > 0);
+  CHECK(strstr(sbuf, "mode: manual\n") != NULL);
+  CHECK(strstr(sbuf, "thermal_throttle: 0\n") != NULL);
+  CHECK(strstr(sbuf, "ticks: ") != NULL);
+  CHECK(strstr(sbuf, "temp_c: ") != NULL);
+}
+
+static void test_governor_hw_fault_and_lifecycle(void) {
+  unsigned long w;
+
+  setup_gov_board();
+  P->hw_write_enable = true;
+  CHECK_EQ(nv_fermi_gov_start(P), 0);
+  gov_ticks(2, 90);
+  CHECK_EQ(gov_active_pstate(), 15);
+
+  /* stop() cancels the work and leaves the governor idle (remove/suspend) */
+  nv_fermi_gov_stop(P);
+  CHECK(!P->gov_running);
+  CHECK_EQ(P->gov_work.pending, 0);
+  CHECK(P->gov_work.cancels >= 1);
+  w = wr_count;
+  gov_ticks(10, 0);              /* a stray tick after stop() is a no-op */
+  CHECK_EQ(wr_count, w);
+  CHECK_EQ(gov_active_pstate(), 15);
+
+  /* resume: restart re-arms the work */
+  CHECK_EQ(nv_fermi_gov_start(P), 0);
+  CHECK(P->gov_running);
+  CHECK_EQ(P->gov_work.pending, 1);
+
+  /* latched hw_fault: governor stops writing immediately and for good */
+  nv_fermi_hw_fault_set(P, "test_fault", -EIO, 0);
+  w = wr_count;
+  gov_ticks(10, 0);
+  CHECK(!P->gov_running);
+  CHECK_EQ(wr_count, w);
+  CHECK_EQ(gov_active_pstate(), 15);
+  CHECK_EQ(nv_fermi_gov_set_auto(P), -EHWPOISON);
+  CHECK_EQ(dev_attr_governor_mode.store(&test_dev, &dev_attr_governor_mode,
+                                        "auto\n", 5), -EHWPOISON);
+  CHECK_EQ(wr_count, w);
+}
+
 int main(void) {
   test_perf_parse();
   test_volt_tables();
@@ -1445,6 +1857,13 @@ int main(void) {
   test_ppwr_busyness();
   test_voltage_set_and_rollback();
   test_pstate_switch_and_invariants();
+  test_governor_fan_curve();
+  test_governor_gate_closed();
+  test_governor_pstate_hysteresis();
+  test_governor_fan_hysteresis();
+  test_governor_thermal_override();
+  test_governor_manual_override();
+  test_governor_hw_fault_and_lifecycle();
   teardown_board();
   free(fake_regs);
   fake_regs = NULL;

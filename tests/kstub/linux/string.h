@@ -8,4 +8,12 @@ static inline size_t strscpy(char *dst, const char *src, size_t n) {
   dst[i] = 0;
   return i;
 }
+/* Like the kernel's sysfs_streq(): a single trailing newline is ignored. */
+static inline bool sysfs_streq(const char *s1, const char *s2) {
+  while (*s1 && *s1 == *s2) { s1++; s2++; }
+  if (*s1 == *s2) return true;
+  if (!*s1 && *s2 == '\n' && !s2[1]) return true;
+  if (*s1 == '\n' && !s1[1] && !*s2) return true;
+  return false;
+}
 #endif

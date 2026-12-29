@@ -234,6 +234,8 @@ static ssize_t pstate_target_store(struct device *dev,
 
   mutex_lock(&priv->mon_lock);
   ret = nv_fermi_pstate_set(priv, (u8)id);
+  if (!ret)
+    nv_fermi_gov_set_manual(priv); /* manual override beats the governor */
   mutex_unlock(&priv->mon_lock);
   if (ret)
     return ret;
@@ -315,6 +317,8 @@ static ssize_t voltage_target_uv_store(struct device *dev,
 
   mutex_lock(&priv->mon_lock);
   ret = nv_hal_set_voltage(priv, (u32)uv);
+  if (!ret)
+    nv_fermi_gov_set_manual(priv);
   mutex_unlock(&priv->mon_lock);
   if (ret)
     return ret;
@@ -519,12 +523,95 @@ static ssize_t fan_duty_percent_store(struct device *dev,
 
   mutex_lock(&priv->mon_lock);
   ret = nv_hal_set_fan(priv, (int)val);
+  if (!ret)
+    nv_fermi_gov_set_manual(priv);
   mutex_unlock(&priv->mon_lock);
   if (ret)
     return ret;
   return (ssize_t)count;
 }
 static DEVICE_ATTR_RW(fan_duty_percent);
+
+/* ---- Phase 5a governor ---------------------------------------------- */
+
+static ssize_t governor_mode_show(struct device *dev,
+                                  struct device_attribute *attr __maybe_unused,
+                                  char *buf) {
+  struct nv_fermi_priv *priv = nv_mon_priv(dev);
+  bool manual;
+
+  if (!priv)
+    return -ENODEV;
+  mutex_lock(&priv->mon_lock);
+  manual = priv->gov_manual;
+  mutex_unlock(&priv->mon_lock);
+  return sysfs_emit(buf, "%s\n", manual ? "manual" : "auto");
+}
+
+static ssize_t governor_mode_store(struct device *dev,
+                                   struct device_attribute *attr __maybe_unused,
+                                   const char *buf, size_t count) {
+  struct nv_fermi_priv *priv = nv_mon_priv(dev);
+  int ret;
+
+  if (!priv)
+    return -ENODEV;
+  if (sysfs_streq(buf, "manual")) {
+    mutex_lock(&priv->mon_lock);
+    nv_fermi_gov_set_manual(priv);
+    mutex_unlock(&priv->mon_lock);
+    return (ssize_t)count;
+  }
+  if (!sysfs_streq(buf, "auto"))
+    return -EINVAL;
+
+  mutex_lock(&priv->mon_lock);
+  ret = nv_fermi_gov_set_auto(priv); /* needs hw_write_enable=1 */
+  mutex_unlock(&priv->mon_lock);
+  if (ret)
+    return ret;
+  return (ssize_t)count;
+}
+static DEVICE_ATTR_RW(governor_mode);
+
+static ssize_t governor_status_show(struct device *dev,
+                                    struct device_attribute *attr __maybe_unused,
+                                    char *buf) {
+  struct nv_fermi_priv *priv = nv_mon_priv(dev);
+  const char *mode;
+  int len = 0;
+
+  if (!priv)
+    return -ENODEV;
+  mutex_lock(&priv->mon_lock);
+  mode = !priv->gov_enable ? "disabled" : (priv->gov_manual ? "manual" : "auto");
+  len += sysfs_emit_at(buf, len, "mode: %s\n", mode);
+  len += sysfs_emit_at(buf, len, "active: %d\n", priv->gov_running ? 1 : 0);
+  if (priv->gov_idx >= 0 && priv->gov_idx < priv->gov_np)
+    len += sysfs_emit_at(buf, len, "pstate_target: %u\n",
+                         priv->gov_ids[priv->gov_idx]);
+  else
+    len += sysfs_emit_at(buf, len, "pstate_target: unknown\n");
+  if (priv->gov_fan_pct >= 0)
+    len += sysfs_emit_at(buf, len, "fan_duty_percent: %d\n", priv->gov_fan_pct);
+  else
+    len += sysfs_emit_at(buf, len, "fan_duty_percent: unknown\n");
+  if (priv->gov_busy_valid)
+    len += sysfs_emit_at(buf, len, "gpu_busy_percent: %d\n", priv->gov_busy_pct);
+  else
+    len += sysfs_emit_at(buf, len, "gpu_busy_percent: unknown\n");
+  if (priv->gov_temp_valid)
+    len += sysfs_emit_at(buf, len, "temp_c: %d\n", priv->gov_temp_c);
+  else
+    len += sysfs_emit_at(buf, len, "temp_c: unknown\n");
+  len += sysfs_emit_at(buf, len, "ticks: %u\n", priv->gov_ticks);
+  len += sysfs_emit_at(buf, len, "switches: %u\n", priv->gov_switches);
+  len += sysfs_emit_at(buf, len, "thermal_throttle: %d\n",
+                       priv->gov_thermal_throttle ? 1 : 0);
+  mutex_unlock(&priv->mon_lock);
+  return len;
+}
+static DEVICE_ATTR_RO(governor_status);
 
 /* ---- PPWR GPU busyness ---------------------------------------------- */
 
@@ -623,6 +710,7 @@ static struct attribute *nv_fermi_attrs[] = {
     &dev_attr_voltage_table.attr,    &dev_attr_voltage_caps.attr,
     &dev_attr_temp_c.attr,           &dev_attr_thermal_status.attr,
     &dev_attr_fan_table.attr,        &dev_attr_fan_duty_percent.attr,
+    &dev_attr_governor_mode.attr,    &dev_attr_governor_status.attr,
     &dev_attr_gpu_busy_percent.attr, &dev_attr_gpu_busy_detail.attr,
     &dev_attr_hw_fault.attr,         &dev_attr_hw_write_enable.attr,
     NULL,

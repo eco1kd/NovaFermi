@@ -26,6 +26,9 @@
 #include <linux/init.h>
 #include <linux/slab.h>
 #include <linux/pm.h>
+#ifndef NV_FERMI_HOST_TEST
+#include <drm/drm_drv.h>
+#endif
 
 #include "nv_fermi_drv.h"
 
@@ -65,13 +68,28 @@ static void nv_fermi_release(struct nv_fermi_priv *priv)
 {
 	struct pci_dev *pdev = priv->pdev;
 
+	/* Unregister the DRM device first so userspace cannot start new
+	 * DDC/EDID or KMS requests while the governor and I2C tear down. */
+	nv_fermi_drm_unregister(priv);
+	/* The governor must be quiescent before anything is restored or
+	 * unmapped. */
+	nv_fermi_gov_stop(priv);
 	/* Restore clocks BEFORE voltage so we never undervolt high clocks. */
+	nv_fermi_disp_hw_restore(priv);
 	nv_fermi_clk_restore(priv);
 	nv_fermi_volt_restore(priv);
 	nv_fermi_fan_restore(priv);
 	nv_fermi_i2c_fini(priv);
 	kfree(priv->vbios);
 	priv->vbios = NULL;
+	if (priv->bar1) {
+		iounmap(priv->bar1);
+		priv->bar1 = NULL;
+	}
+	if (priv->bar1_requested) {
+		pci_release_region(pdev, 1);
+		priv->bar1_requested = false;
+	}
 	if (priv->bar0)
 		iounmap(priv->bar0);
 	priv->bar0 = NULL;
@@ -105,12 +123,20 @@ static int nv_fermi_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	pr_info(DRV_NAME ": found device %04x:%04x (bus %s), revision=0x%02x\n",
 		id->vendor, id->device, pci_name(pdev), pdev->revision);
 
+#ifdef NV_FERMI_HOST_TEST
 	priv = devm_kzalloc(&pdev->dev, sizeof(*priv), GFP_KERNEL);
 	if (!priv)
 		return -ENOMEM;
+#else
+	priv = devm_drm_dev_alloc(&pdev->dev, &nv_fermi_drm_driver,
+				  struct nv_fermi_priv, drm);
+	if (IS_ERR(priv))
+		return PTR_ERR(priv);
+#endif
 	priv->pdev = pdev;
 	mutex_init(&priv->i2c_lock);
 	mutex_init(&priv->mon_lock);
+	nv_fermi_gov_init(priv);
 	/* The GF108 operation table is installed before any register access:
 	 * nv_rd32()/nv_wr32() have no direct-ioread fallback. */
 	nv_fermi_hw_init(priv);
@@ -163,6 +189,25 @@ static int nv_fermi_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		goto err_release;
 	}
 
+	/* Phase 5b.2: map BAR1 (linear VRAM aperture) for DRM scanout. */
+	priv->bar1_len = pci_resource_len(pdev, 1);
+	if (priv->bar1_len >= (resource_size_t)(320 * 200 * 4)) {
+		if (pci_request_region(pdev, 1, DRV_NAME) == 0) {
+			priv->bar1_requested = true;
+			priv->bar1 = pci_ioremap_bar(pdev, 1);
+			if (priv->bar1) {
+				pr_info(DRV_NAME ": BAR1 (VRAM) mapped, size=%llu bytes\n",
+					(unsigned long long)priv->bar1_len);
+			} else {
+				pr_warn(DRV_NAME ": failed to map BAR1 (scanout unavailable)\n");
+				pci_release_region(pdev, 1);
+				priv->bar1_requested = false;
+			}
+		} else {
+			pr_warn(DRV_NAME ": pci_request_region(BAR1) failed (scanout unavailable)\n");
+		}
+	}
+
 	ret = nv_fermi_read_vbios(priv);
 	if (ret) {
 		pr_warn(DRV_NAME ": VBIOS read failed (code %d) -- BIT/DCB/PERF parsing skipped\n", ret);
@@ -171,12 +216,14 @@ static int nv_fermi_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		if (nv_fermi_parse_dcb(priv, &priv->dcb) == 0) {
 			priv->dcb_valid = true;
 			nv_fermi_parse_gpio(priv);
+			(void)nv_fermi_parse_disp(priv);
 		} else {
 			pr_warn(DRV_NAME ": DCB parsing failed -- I2C/GPIO tables unavailable\n");
 		}
 	}
 
 	(void)nv_fermi_i2c_init(priv);
+	nv_fermi_disp_hw_init(priv);
 
 	/* Phase 4 (1.0.2): read-only monitor layer.  Each step is independent:
 	 * a missing table or sensor is reported and the rest keeps working.
@@ -213,9 +260,36 @@ static int nv_fermi_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		pci_set_drvdata(pdev, NULL);
 		return ret;
 	}
+
+	(void)nv_fermi_gov_start(priv);
+
+	ret = nv_fermi_drm_init(priv);
+	if (ret) {
+		pr_err(DRV_NAME ": DRM/KMS init failed (%d), rolling back\n", ret);
+		nv_fermi_release(priv);
+		pci_set_drvdata(pdev, NULL);
+		return ret;
+	}
+
+	ret = nv_fermi_drm_register(priv);
+	if (ret) {
+		pr_err(DRV_NAME ": DRM/KMS register failed (%d), rolling back\n", ret);
+		nv_fermi_release(priv);
+		pci_set_drvdata(pdev, NULL);
+		return ret;
+	}
+
 	return 0;
 
 err_release:
+	if (priv->bar1) {
+		iounmap(priv->bar1);
+		priv->bar1 = NULL;
+	}
+	if (priv->bar1_requested) {
+		pci_release_region(pdev, 1);
+		priv->bar1_requested = false;
+	}
 	if (priv->bar0) {
 		iounmap(priv->bar0);
 		priv->bar0 = NULL;
@@ -247,7 +321,11 @@ static int nv_fermi_suspend_dev(struct device *dev)
 
 	if (!priv)
 		return 0;
+	/* Stop the governor first: it must not write while clocks, voltage and
+	 * the fan are restored or while the GPU is powered down. */
+	nv_fermi_gov_stop(priv);
 	/* Restore clocks BEFORE voltage so we never undervolt high clocks. */
+	nv_fermi_disp_hw_restore(priv);
 	nv_fermi_clk_restore(priv);
 	nv_fermi_volt_restore(priv);
 	nv_fermi_fan_restore(priv);
@@ -280,9 +358,14 @@ static int nv_fermi_resume_dev(struct device *dev)
 	}
 
 	nv_fermi_i2c_resume(priv);
+	nv_fermi_disp_hw_init(priv);
 	ret = nv_fermi_monitor_resume(priv);
 	if (ret)
 		pr_warn(DRV_NAME ": resume: monitor re-read incomplete (%d)\n", ret);
+	/* Restart the governor only after sensors were re-initialised and the
+	 * NV_PMC_BOOT_0 check passed. */
+	if (!ret)
+		(void)nv_fermi_gov_start(priv);
 	return ret;
 }
 
